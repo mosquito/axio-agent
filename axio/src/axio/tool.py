@@ -136,12 +136,57 @@ def _default_format_stream_result(chunks: list[tuple[float, str, str]]) -> str:
 
 
 @dataclass(frozen=True, slots=True)
+class Safety:
+    """What a handler does to the world outside the process.
+
+    A handler declares this once, with `read_only_tool` or `destructive_tool`. The tool that
+    binds the handler carries the same flags, so a caller reads them without the handler.
+    """
+
+    read_only: bool = False
+    destructive: bool = False
+    idempotent: bool = False
+
+
+def read_only_tool[F: Callable[..., Any]](handler: F) -> F:
+    """Declare that the handler changes nothing and can be repeated.
+
+    A caller that approves calls on its own can run it without asking.
+    """
+    setattr(handler, "__axio_safety__", Safety(read_only=True, idempotent=True))
+    return handler
+
+
+def destructive_tool[F: Callable[..., Any]](handler: F) -> F:
+    """Declare that the handler can destroy or overwrite something, or spend a resource.
+
+    A caller that approves calls on its own is expected to stop at this one.
+    """
+    setattr(handler, "__axio_safety__", Safety(destructive=True))
+    return handler
+
+
+@dataclass(frozen=True, slots=True)
 class Tool[T]:
     name: ToolName
     handler: Callable[..., Awaitable[Any]]
     description: str = ""
     guards: tuple[PermissionGuard, ...] = ()
     concurrency: int | None = None
+
+    #: The call changes nothing outside the process and has no other effect.
+    #:
+    #: The three flags below are not arguments: a tool knows its own implementation, and
+    #: nothing outside it does. A handler declares them with `read_only_tool` or
+    #: `destructive_tool`, and a tool class states them for every tool of its kind.
+    read_only: bool = field(init=False, default=False)
+
+    #: The call can destroy or overwrite something, or spend a resource. A caller that
+    #: approves calls on its own is expected to stop at this one.
+    destructive: bool = field(init=False, default=False)
+
+    #: The same call with the same arguments can be repeated safely.
+    idempotent: bool = field(init=False, default=False)
 
     context: T = field(default=MappingProxyType({}), compare=False)  # type: ignore[assignment]
     schema: MappingProxyType[str, Any] = field(default=MappingProxyType({}), repr=False, compare=False)
@@ -157,6 +202,22 @@ class Tool[T]:
     def __post_init__(self) -> None:
         if self.access is None:
             object.__setattr__(self, "access", getattr(self.handler, "__axio_access__", None))
+        declared = getattr(self.handler, "__axio_safety__", None)
+        if isinstance(declared, Safety):
+            # A tool class states what every tool of its kind does, so it is not overwritten.
+            # Otherwise the handler says it, which is the only other place that knows.
+            if not self.read_only and not self.destructive:
+                object.__setattr__(self, "read_only", declared.read_only)
+                object.__setattr__(self, "destructive", declared.destructive)
+            elif self.read_only and declared.destructive or self.destructive and declared.read_only:
+                raise ValueError(
+                    f"Tool {self.name!r} is {'read-only' if self.read_only else 'destructive'}, "
+                    f"and its handler declares the opposite."
+                )
+            if not self.idempotent:
+                object.__setattr__(self, "idempotent", declared.idempotent)
+        if self.read_only and self.destructive:
+            raise ValueError(f"Tool {self.name!r} cannot be both read-only and destructive.")
         if not inspect.iscoroutinefunction(self.handler):
             raise TypeError(
                 f"Tool {self.name!r} handler {self.handler!r} must be an async function (coroutinefunction)."
@@ -201,6 +262,26 @@ class Tool[T]:
         object.__setattr__(self, "_schema_explicit", schema_explicit)
         if self.concurrency is not None:
             object.__setattr__(self, "_semaphore", asyncio.Semaphore(self.concurrency))
+
+    @property
+    def safety(self) -> Safety:
+        """What this tool does to the world outside the process, as one value."""
+        return Safety(read_only=self.read_only, destructive=self.destructive, idempotent=self.idempotent)
+
+    def with_safety(self, safety: Safety) -> Tool[T]:
+        """A copy of this tool whose effects are restated for the place it is used in.
+
+        The handler and the tool class know the implementation. A caller can know more about
+        the surroundings: a read-only filesystem makes a listing repeatable, and a sandbox
+        makes a command harmless. That knowledge belongs to the caller, so it restates the
+        effects here rather than guessing them at every call.
+        """
+        if safety.read_only and safety.destructive:
+            raise ValueError(f"Tool {self.name!r} cannot be both read-only and destructive.")
+        clone = dc_replace(self)
+        for flag in ("read_only", "destructive", "idempotent"):
+            object.__setattr__(clone, flag, getattr(safety, flag))
+        return clone
 
     @asynccontextmanager
     async def _acquire(self) -> AsyncGenerator[None, None]:
@@ -334,3 +415,18 @@ class Tool[T]:
                 raise HandlerError(str(exc)) from exc
             finally:
                 CONTEXT.reset(token)
+
+
+@dataclass(frozen=True, slots=True)
+class ReadOnlyTool[T](Tool[T]):
+    """A tool that changes nothing outside the process and can be repeated."""
+
+    read_only: bool = field(init=False, default=True)
+    idempotent: bool = field(init=False, default=True)
+
+
+@dataclass(frozen=True, slots=True)
+class DestructiveTool[T](Tool[T]):
+    """A tool that can destroy or overwrite something, or spend a resource."""
+
+    destructive: bool = field(init=False, default=True)

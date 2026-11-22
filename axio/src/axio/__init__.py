@@ -44,7 +44,7 @@ from .permission import ConcurrentGuard, PermissionGuard
 from .realtime import RealtimeAgent
 from .selector import ToolSelector
 from .stream import AgentStream
-from .tool import CONTEXT, Tool
+from .tool import CONTEXT, DestructiveTool, ReadOnlyTool, Safety, Tool, destructive_tool, read_only_tool
 from .transport import (
     CompletionTransport,
     RealtimePlaybackControl,
@@ -102,6 +102,11 @@ __all__ = [
     "TextDelta",
     "TextSignature",
     "Tool",
+    "ReadOnlyTool",
+    "DestructiveTool",
+    "Safety",
+    "read_only_tool",
+    "destructive_tool",
     "ToolFieldDelta",
     "ToolFieldEnd",
     "ToolFieldStart",

@@ -9,9 +9,11 @@ from collections.abc import Iterator
 from pathlib import Path
 
 from axio.field import StrictStr
+from axio.tool import read_only_tool
 from axio.tool_access import Access, tool_access
 
 
+@read_only_tool
 @tool_access(
     lambda arguments: (
         Access("read", str(arguments.get("path", "."))),

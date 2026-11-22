@@ -7,9 +7,11 @@ from datetime import datetime
 from pathlib import Path
 
 from axio.field import StrictStr
+from axio.tool import read_only_tool
 from axio.tool_access import file_access, tool_access
 
 
+@read_only_tool
 @tool_access(file_access("read", "directory", default="."))
 async def list_files(directory: StrictStr = ".") -> str:
     """List files and directories. Shows permissions, size, modification time,

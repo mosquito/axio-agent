@@ -156,6 +156,98 @@ agent = Agent(
 )
 ```
 
+## Saying what a tool does
+
+A tool carries three flags, and a caller reads them to decide whether to run the call without
+asking. `read_only` means the call changes nothing outside the process. `destructive` means it
+can destroy or overwrite something, or spend a resource. `idempotent` means the same call can
+be repeated safely.
+
+The flags are not arguments of `Tool`. A tool knows its own implementation, and nothing
+outside it does, so only two places state them: the handler, or the tool class.
+
+Declare them on the handler. This also reaches a handler published as an `axio.tools` entry
+point, where the core builds the tool and the provider never sees the constructor:
+
+<!-- name: test_tool_safety -->
+```python
+from axio import Tool, destructive_tool, read_only_tool
+
+
+@read_only_tool
+async def count_lines(text: str) -> int:
+    """Count the lines of a text."""
+    return len(text.splitlines())
+
+
+@destructive_tool
+async def truncate(path: str) -> str:
+    """Empty a file."""
+    return f"emptied {path}"
+
+
+counter = Tool(name="count_lines", handler=count_lines)
+emptier = Tool(name="truncate", handler=truncate)
+
+assert counter.read_only and counter.idempotent
+assert emptier.destructive and not emptier.idempotent
+```
+
+A provider that builds its own tools states the same through the two classes, which saves
+declaring it on every handler:
+
+<!-- name: test_tool_safety -->
+```python
+from axio import DestructiveTool, ReadOnlyTool
+
+
+async def search(query: str) -> str:
+    """Search the index."""
+    return f"hits for {query}"
+
+
+searched = ReadOnlyTool(name="search", handler=search)
+purged = DestructiveTool(name="purge", handler=truncate)
+
+assert searched.read_only and searched.idempotent
+assert purged.destructive
+```
+
+Nothing else can set them, and a class that disagrees with its handler is a mistake rather
+than a choice:
+
+<!-- name: test_tool_safety -->
+```python
+import pytest
+
+with pytest.raises(TypeError, match="read_only"):
+    Tool(name="count_lines", handler=count_lines, read_only=True)  # type: ignore[arg-type]
+
+with pytest.raises(ValueError, match="declares the opposite"):
+    ReadOnlyTool(name="truncate", handler=truncate)
+```
+
+### Restating the effects for the surroundings
+
+The handler and the class know the implementation. A caller can know more about the
+surroundings: a read-only filesystem makes a listing repeatable, and a sandbox makes a command
+harmless. `with_safety` returns a copy that says so, and leaves the tool it came from alone:
+
+<!-- name: test_tool_safety -->
+```python
+from dataclasses import replace
+
+from axio import Safety
+
+listing = Tool(name="count_lines", handler=count_lines)
+on_frozen_fs = listing.with_safety(replace(listing.safety, idempotent=True))
+
+assert on_frozen_fs.idempotent
+assert listing.safety == Safety(read_only=True, idempotent=True)
+```
+
+Read the flags back together with `tool.safety` when a caller needs all three.
+
 ## Adding guards
 
 Attach guards to control when the tool can run:

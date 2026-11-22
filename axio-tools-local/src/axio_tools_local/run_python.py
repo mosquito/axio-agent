@@ -6,9 +6,11 @@ import subprocess
 import sys
 import tempfile
 
+from axio.tool import destructive_tool
 from axio.tool_access import Access, tool_access
 
 
+@destructive_tool
 @tool_access(lambda arguments: (Access("execute", arguments.get("cwd", ".")),))
 async def run_python(
     code: str,

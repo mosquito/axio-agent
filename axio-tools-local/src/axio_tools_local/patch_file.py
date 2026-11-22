@@ -7,6 +7,7 @@ import threading
 from pathlib import Path
 
 from axio.field import StrictStr
+from axio.tool import destructive_tool
 from axio.tool_access import file_access, tool_access
 
 # Tracks absolute paths patched since the last read_file call for that path.
@@ -37,6 +38,7 @@ def clear_patched(path: str) -> None:
         _patched_files.discard(path)
 
 
+@destructive_tool
 @tool_access(file_access("write", "file_path"))
 async def patch_file(
     file_path: StrictStr,

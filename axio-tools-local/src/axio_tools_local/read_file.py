@@ -5,6 +5,7 @@ import os
 
 from axio.blocks import AudioBlock, AudioMediaType, ImageBlock, ImageMediaType, TextBlock, VideoBlock, VideoMediaType
 from axio.field import StrictStr
+from axio.tool import read_only_tool
 from axio.tool_access import file_access, tool_access
 
 from .patch_file import clear_patched
@@ -117,6 +118,7 @@ def _read_text(
     return result
 
 
+@read_only_tool
 @tool_access(file_access("read", "filename"))
 async def read_file(
     filename: StrictStr,
