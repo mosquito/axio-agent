@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import logging
-from collections.abc import Generator, Iterable, Mapping
+from collections.abc import Callable, Generator, Iterable, Mapping
 from dataclasses import replace
 from enum import StrEnum
 from pathlib import Path
@@ -79,6 +79,7 @@ from axio_tui.transport_registry import RoleBinding, TransportRegistry
 
 from . import tools as _tools
 from .mcp import MCPScreen
+from .mode import DESCRIPTIONS, Mode, badge, cycle, parse, reads_only
 from .options import StartupOptions
 from .paths import ConfigPaths, ConfigurationPaths
 from .permissions import ConfigRuleStore, PermissionsScreen, prompt_permission
@@ -428,6 +429,7 @@ class AgentApp(App[None]):
         Binding("ctrl+c", "quit", "Quit"),
         Binding("ctrl+l", "clear_log", "Clear"),
         Binding("escape", "stop_agent", "Stop", show=False),
+        Binding("ctrl+y", "cycle_mode", "Mode"),
         Binding("f12", "toggle_dev_console", "DevConsole", show=False),
         Binding("alt+up", "nav_up", "Prev Msg"),
         Binding("alt+down", "nav_down", "Next Msg"),
@@ -514,6 +516,9 @@ class AgentApp(App[None]):
         self._permissions = PolicyGuard(
             self.paths.project_root, self._permission_prompt, advisor=self._permission_advice
         )
+        #: What the application answers when a call needs permission. Every session starts
+        #: in ask mode: a mode that approves calls is not carried over from a previous one.
+        self.mode = Mode.ASK
         self._current_md: Markdown | None = None
         #: Appends to the answer being written. Kept because `Markdown.update` reparses and
         #: remounts the whole document, which costs more the longer the answer gets.
@@ -953,7 +958,7 @@ class AgentApp(App[None]):
         cache `_refresh_token_totals` keeps.
         """
         total_in, total_out = self._total_tokens
-        parts: list[str] = []
+        parts: list[str] = [badge(self.mode)]
         if self._agent_emoji:
             parts.append(self._agent_emoji)
         parts.append(f"Model: {self._model_name}")
@@ -1140,7 +1145,37 @@ class AgentApp(App[None]):
                 raise GuardError("Review dialog is unavailable")
 
     async def _permission_prompt(self, request: PermissionRequest) -> Approval:
+        """Answer a call that no rule covers, which is what the mode decides.
+
+        A rule that denies the call is applied before this, so no mode can approve it.
+        """
+        if self.mode is Mode.AUTO:
+            return Approval(decision="allow", lifetime="once")
+        if self.mode is Mode.PLAN:
+            if reads_only(request):
+                return Approval(decision="allow", lifetime="once")
+            raise GuardError(
+                f"Plan mode allows reading only, and {request.tool} changes something. "
+                "Report the change you would make, or ask the user to leave plan mode."
+            )
         return await prompt_permission(self, request)
+
+    async def set_mode(self, mode: Mode) -> None:
+        """Change what the application answers, and say so in the transcript."""
+        self.mode = mode
+        await self._update_status()
+        await self._write_meta(f"[dim]Mode: {mode.upper()} - {DESCRIPTIONS[mode]}[/]")
+
+    async def action_cycle_mode(self) -> None:
+        await self.set_mode(cycle(self.mode))
+
+    def _mode_setter(self, mode: Mode) -> Callable[[], None]:
+        """A palette entry runs without awaiting, so the change is handed to a worker."""
+
+        def select() -> None:
+            self.run_worker(self.set_mode(mode))
+
+        return select
 
     async def _permission_advice(self, tool: Tool[Any], arguments: Mapping[str, Any]) -> str:
         if "llm" in self._disabled_guards or tool.name not in self._guard_tool_map.get("llm", set()):
@@ -1419,6 +1454,9 @@ class AgentApp(App[None]):
         yield SystemCommand("Reload Workspace", "Reload instructions, skills and MCP", self._reload_workspace)
         yield SystemCommand("Manage Plugins", "Configure tools and guards", self._show_plugin_hub)
         yield SystemCommand("Permissions", "Inspect and revoke chat or project rules", self._show_permissions)
+        for mode in Mode:
+            if mode is not self.mode:
+                yield SystemCommand(f"Mode: {mode.upper()}", DESCRIPTIONS[mode].capitalize(), self._mode_setter(mode))
         for pname, plugin in self._tools_plugins.items():
             yield SystemCommand(
                 f"Manage {plugin.label}",
@@ -1892,6 +1930,18 @@ class AgentApp(App[None]):
 
         if value == "/permissions":
             self._show_permissions()
+            return
+
+        if value.split()[0] == "/mode":
+            argument = value[len("/mode") :].strip()
+            if not argument:
+                await self._write_meta(f"[dim]Mode: {self.mode.upper()} - {DESCRIPTIONS[self.mode]}[/]")
+                return
+            mode = parse(argument)
+            if mode is None:
+                await self._write_meta("Usage: /mode [ask|auto|plan]")
+                return
+            await self.set_mode(mode)
             return
 
         if value.split()[0] in {"/skills", "/mcp", "/instructions", "/config"}:
