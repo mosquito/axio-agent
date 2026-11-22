@@ -62,7 +62,10 @@ def error_message(error: Exception) -> str:
     if isinstance(error, aiohttp.ClientError):
         return "The network request failed."
     if isinstance(error, ValueError):
-        return "The command configuration or model catalog is invalid."
+        # These carry a written reason, such as a model missing from the account catalogue.
+        # The text is written here, not echoed from a provider, so it says what to do next.
+        # A bare ValueError comes from credential validation, which states nothing by design.
+        return str(error) or "The stored account record is invalid. Sign in again."
     return "Could not access the local credential store."
 
 

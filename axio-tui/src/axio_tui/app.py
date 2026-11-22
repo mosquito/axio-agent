@@ -952,6 +952,15 @@ class AgentApp(App[None]):
         self._agent_message = message
         self._draw_run_status()
 
+    def _run_status(self) -> Static | None:
+        """The line of the run, or None when it is gone.
+
+        A run ends while the application may already be closing, and the last of the cleanup
+        must not fail on a widget that is no longer mounted.
+        """
+        found = self.query("#tui-status")
+        return found.first(Static) if found else None
+
     def _start_run_status(self) -> None:
         """Show that the run is alive, from the moment it starts.
 
@@ -961,7 +970,10 @@ class AgentApp(App[None]):
         self._run_started = monotonic()
         self._agent_message = ""
         self._run_phase = "waiting for the model"
-        self.query_one("#tui-status", Static).add_class("visible")
+        line = self._run_status()
+        if line is None:
+            return
+        line.add_class("visible")
         if self._run_timer is None:
             self._run_timer = self.set_interval(1 / RUN_STATUS_HZ, self._draw_run_status)
         self._draw_run_status()
@@ -970,12 +982,13 @@ class AgentApp(App[None]):
         """Redraw the line of the run. The spinner moving is what says the run is alive."""
         if not self._is_running:
             return
+        line = self._run_status()
+        if line is None:
+            return
         self._run_frame = (self._run_frame + 1) % len(RUN_SPINNER)
         took = monotonic() - self._run_started
         said = f" - {escape(self._agent_message)}" if self._agent_message else ""
-        self.query_one("#tui-status", Static).update(
-            f"{RUN_SPINNER[self._run_frame]} {self._run_phase} {took:.1f}s{said}"
-        )
+        line.update(f"{RUN_SPINNER[self._run_frame]} {self._run_phase} {took:.1f}s{said}")
 
     def _set_run_phase(self, phase: str) -> None:
         """Name what the run is doing now. The spinner says that it is still doing it."""
@@ -987,7 +1000,9 @@ class AgentApp(App[None]):
         if self._run_timer is not None:
             self._run_timer.stop()
             self._run_timer = None
-        self.query_one("#tui-status", Static).remove_class("visible")
+        line = self._run_status()
+        if line is not None:
+            line.remove_class("visible")
 
     async def _refresh_token_totals(self) -> None:
         """Read the context token totals and redraw the status line.
@@ -1028,7 +1043,11 @@ class AgentApp(App[None]):
             pct = self._last_input_tokens * 100 // ctx_win
             parts.append(f"Context: {self._last_input_tokens:,} / {ctx_win:,} ({pct}%)")
         parts.append(f"Tokens: {total_in:,} in / {total_out:,} out")
-        self.query_one("#status", Static).update("  |  ".join(parts))
+        # A run ends while the application may already be closing, and the last status update
+        # must not fail on a widget that is no longer mounted.
+        found = self.query("#status")
+        if found:
+            found.first(Static).update("  |  ".join(parts))
 
     async def _write_text(self, fragment: str) -> None:
         """Append `fragment` to the answer being written, and open one if there is none."""
@@ -2451,6 +2470,9 @@ class AgentApp(App[None]):
                                 else:
                                     await self._close_answer()
                             case Error(exception=exc):
+                                # The transport writes a short line for the user; the whole of
+                                # it goes to the log, which is the only place to see a cause.
+                                logger.warning("The run failed", exc_info=exc)
                                 describe = getattr(self._agent.transport, "format_error", str)
                                 detail = describe(exc) if isinstance(exc, Exception) else type(exc).__name__
                                 await self._write_meta(f"[red]Error: {escape(detail)}[/]")
