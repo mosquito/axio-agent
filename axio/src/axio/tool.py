@@ -155,6 +155,11 @@ class Tool[T]:
     #: Set it when the same call with the same arguments can be repeated safely.
     idempotent: bool = False
 
+    #: The call reaches entities outside this machine, such as a network service. True until
+    #: the author declares otherwise. The four flags above are the four hints of an MCP tool,
+    #: with the defaults of that protocol.
+    open_world: bool = True
+
     context: T = field(default=MappingProxyType({}), compare=False)  # type: ignore[assignment]
     schema: MappingProxyType[str, Any] = field(default=MappingProxyType({}), repr=False, compare=False)
     access: AccessDescriptor | None = field(default=None, kw_only=True, repr=False, compare=False)

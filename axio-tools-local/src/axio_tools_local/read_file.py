@@ -153,4 +153,4 @@ async def read_file(
 
 
 #: Published in the `axio.tools` entry points, where a bare handler would count as destructive.
-read_file_tool: ReadOnlyTool[Any] = ReadOnlyTool(name="read_file", handler=read_file)
+read_file_tool: ReadOnlyTool[Any] = ReadOnlyTool(name="read_file", handler=read_file, open_world=False)

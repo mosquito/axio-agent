@@ -78,4 +78,4 @@ def candidate_files(base: Path) -> list[Path]:
 
 
 #: Published in the `axio.tools` entry points, where a bare handler would count as destructive.
-search_files_tool: ReadOnlyTool[Any] = ReadOnlyTool(name="search_files", handler=search_files)
+search_files_tool: ReadOnlyTool[Any] = ReadOnlyTool(name="search_files", handler=search_files, open_world=False)

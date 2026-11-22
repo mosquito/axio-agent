@@ -42,4 +42,4 @@ async def list_files(directory: StrictStr = ".") -> str:
 
 
 #: Published in the `axio.tools` entry points, where a bare handler would count as destructive.
-list_files_tool: ReadOnlyTool[Any] = ReadOnlyTool(name="list_files", handler=list_files)
+list_files_tool: ReadOnlyTool[Any] = ReadOnlyTool(name="list_files", handler=list_files, open_world=False)

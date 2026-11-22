@@ -19,10 +19,11 @@ async def handler(value: str) -> str:
 class TestTheDefault:
     """An undeclared tool counts as the dangerous kind."""
 
-    def test_a_tool_is_destructive_until_declared_otherwise(self) -> None:
+    def test_a_tool_is_destructive_and_open_until_declared_otherwise(self) -> None:
+        # The four flags and their defaults are the four hints of an MCP tool.
         tool: Tool[Any] = Tool(name="unknown", handler=handler)
 
-        assert tool.destructive
+        assert tool.destructive and tool.open_world
         assert not tool.read_only
         assert not tool.idempotent
 
@@ -41,6 +42,22 @@ class TestWhatTheAuthorDeclares:
         tool: Tool[Any] = Tool(name="ls", handler=handler, read_only=True)
 
         assert not tool.destructive
+
+    def test_a_local_call_closes_the_world(self) -> None:
+        # A read of a local file reaches nothing outside this machine; a read of a web page
+        # does, so the flag is separate from `read_only`.
+        local: Tool[Any] = ReadOnlyTool(name="ls", handler=handler, open_world=False)
+        remote: Tool[Any] = ReadOnlyTool(name="fetch", handler=handler)
+
+        assert not local.open_world
+        assert remote.open_world
+
+    def test_a_call_that_only_adds_is_not_destructive(self) -> None:
+        # Neither a read nor a destroy: `destructive` is not the opposite of `read_only`.
+        appending: Tool[Any] = Tool(name="append", handler=handler, destructive=False)
+
+        assert not appending.destructive
+        assert not appending.read_only
 
     def test_a_repeatable_call_need_not_be_a_read(self) -> None:
         tool: Tool[Any] = Tool(name="put", handler=handler, idempotent=True)

@@ -45,11 +45,14 @@ def _bind_tool(
     cwd: Path,
     parameter: str,
     tool_class: type[Tool[Any]] = Tool,
+    *,
+    open_world: bool = True,
 ) -> Tool[Any]:
     """Bind this provider's path parameter for both execution and effect reporting.
 
-    `tool_class` says what the tool does. The default is a destructive tool, which is what a
-    tool is until it says otherwise.
+    `tool_class` says what kind of call this is. The default is a destructive tool, which is
+    what every tool counts as until its author declares otherwise. `open_world` is false for a
+    tool that only touches local files.
     """
     signature = inspect.signature(handler)
     declaration = getattr(handler, "__axio_access__")
@@ -83,17 +86,18 @@ def _bind_tool(
                 yield key, text
 
         setattr(call, "stream", bound_stream)
-    return tool_class(name=handler.__name__, handler=call, access=access)
+    return tool_class(name=handler.__name__, handler=call, access=access, open_world=open_world)
 
 
 def local_tools(cwd: Path) -> list[Tool[Any]]:
     """Create stable tools whose relative paths use the supplied directory."""
     return [
-        _bind_tool(read_file, cwd, "filename", ReadOnlyTool),
-        _bind_tool(write_file, cwd, "file_path"),
-        _bind_tool(patch_file, cwd, "file_path"),
-        _bind_tool(list_files, cwd, "directory", ReadOnlyTool),
-        _bind_tool(search_files, cwd, "path", ReadOnlyTool),
+        # A file tool stays on this machine. A command or a script can reach anything.
+        _bind_tool(read_file, cwd, "filename", ReadOnlyTool, open_world=False),
+        _bind_tool(write_file, cwd, "file_path", open_world=False),
+        _bind_tool(patch_file, cwd, "file_path", open_world=False),
+        _bind_tool(list_files, cwd, "directory", ReadOnlyTool, open_world=False),
+        _bind_tool(search_files, cwd, "path", ReadOnlyTool, open_world=False),
         _bind_tool(shell, cwd, "cwd"),
         _bind_tool(run_python, cwd, "cwd"),
     ]
