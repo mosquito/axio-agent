@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Iterable
+import logging
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from types import MappingProxyType
 from typing import Any
 
@@ -11,6 +12,28 @@ from aiohttp_tiny_mcp.protocol.models import ToolDef
 from axio.tool import Tool
 
 from .session import MCPSession
+
+logger = logging.getLogger(__name__)
+
+
+def hint(annotations: Mapping[str, Any] | None, spellings: tuple[str, ...], *, default: bool) -> bool:
+    """One tool hint a server declared, or `default` when it declared none.
+
+    The protocol names a hint with the `Hint` suffix. A server that leaves the suffix out, or
+    writes the name in snake case, is read too. A value that is not a boolean is ignored and
+    reported, because a wrong type says nothing about the call.
+    """
+    if annotations is None:
+        return default
+    for spelling in spellings:
+        if spelling not in annotations:
+            continue
+        value = annotations[spelling]
+        if isinstance(value, bool):
+            return value
+        logger.warning("MCP tool hint %s is %r, not a boolean; ignored", spelling, value)
+        return default
+    return default
 
 
 def result_text(result: CallToolResult) -> str:
@@ -61,6 +84,9 @@ def build_tools(session: MCPSession, definitions: Iterable[ToolDef]) -> list[Too
             description=description,
             session=session,
         )
+        # The defaults are the defaults of the protocol: a tool a server says nothing about
+        # is destructive and reaches the outside world.
+        annotations = definition.annotations
         tools.append(
             Tool(
                 name=tool_name,
@@ -68,6 +94,10 @@ def build_tools(session: MCPSession, definitions: Iterable[ToolDef]) -> list[Too
                 handler=handler,
                 schema=MappingProxyType(dict(definition.input_schema)),
                 permission_identity=session.config.permission_identity,
+                read_only=hint(annotations, ("readOnlyHint", "readOnly", "read_only"), default=False),
+                destructive=hint(annotations, ("destructiveHint", "destructive"), default=True),
+                idempotent=hint(annotations, ("idempotentHint", "idempotent"), default=False),
+                open_world=hint(annotations, ("openWorldHint", "openWorld", "open_world"), default=True),
             )
         )
     return tools

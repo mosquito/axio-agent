@@ -200,6 +200,30 @@ Tools are prefixed with the server name and a double underscore:
 For example, a `read_file` tool from a server named `fs` becomes `fs__read_file`.
 This prevents name collisions when multiple servers expose tools with the same name.
 
+## What a tool does
+
+A server may annotate each tool with the four MCP hints, and each one becomes a flag of the
+`Tool` it builds:
+
+| Hint | Flag | Default |
+|---|---|---|
+| `readOnlyHint` | `read_only` | `False` |
+| `destructiveHint` | `destructive` | `True` |
+| `idempotentHint` | `idempotent` | `False` |
+| `openWorldHint` | `open_world` | `True` |
+
+The defaults are the defaults of the protocol, so a tool a server says nothing about counts as
+destructive and as reaching the outside world. A caller that approves calls on its own stops
+at it. A hint whose value is not a boolean is ignored and logged, because a wrong type says
+nothing about the call.
+
+`destructive` is not the opposite of `read_only`. A tool that declares `destructiveHint:
+false` without `readOnlyHint` changes something and destroys nothing, such as a tool that
+appends a record.
+
+A server that spells a hint without its `Hint` suffix, or in snake case, is read too. Hints
+inform the host and are not enforced: the permission rules still apply to every call.
+
 ## Multiple servers
 
 Pass multiple configs to `load_mcp_tools` - tools from all servers are merged

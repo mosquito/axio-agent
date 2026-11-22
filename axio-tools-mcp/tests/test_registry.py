@@ -440,3 +440,49 @@ async def test_tools_catalog_has_initialization_deadline() -> None:
     assert registry.server_status("slow") == "error"
     assert "timed out after 0.05s" in registry.inspect_servers()[0].errors[0]
     session.close.assert_awaited_once()
+
+
+async def test_tool_hints_of_a_live_server_reach_the_tools() -> None:
+    """A server declares the effects of each tool, and the tools arrive with them."""
+    from aiohttp_tiny_mcp import Registry
+    from aiohttp_tiny_mcp.protocol.models import Hint
+    from aiohttp_tiny_mcp.testing import serving
+
+    registry = Registry("hints", "1")
+
+    async def peek(args: Nothing) -> str:
+        """Read something local."""
+        return "ok"
+
+    async def append(args: Nothing) -> str:
+        """Add a line, and destroy nothing."""
+        return "ok"
+
+    async def anything(args: Nothing) -> str:
+        """Nothing declared about it."""
+        return "ok"
+
+    registry.tool(annotations=dict(Hint.READ_ONLY) | dict(Hint.IDEMPOTENT) | {"openWorldHint": False})(peek)
+    registry.tool(annotations={"destructiveHint": False})(append)
+    registry.tool()(anything)
+
+    async with serving(registry) as url:
+        client = MCPRegistry()
+        await client.add_server(MCPServerConfig(name="srv", url=url))
+        try:
+            tools = {tool.name: tool for tool in client.all_tools}
+            flags = {
+                name: (tool.read_only, tool.destructive, tool.idempotent, tool.open_world)
+                for name, tool in tools.items()
+                if name in {"srv__peek", "srv__append", "srv__anything"}
+            }
+        finally:
+            await client.close()
+
+    assert flags == {
+        "srv__peek": (True, False, True, False),
+        # Neither a read nor a destroy, which is the third state the protocol allows.
+        "srv__append": (False, False, False, True),
+        # A tool the server said nothing about keeps the defaults of the protocol.
+        "srv__anything": (False, True, False, True),
+    }

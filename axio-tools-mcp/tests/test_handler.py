@@ -332,3 +332,65 @@ async def test_json_schema_type_arrays(value: Any) -> None:
     cast(AsyncMock, session.call_tool).assert_awaited_once_with("board", {"project": value})
     with pytest.raises(Exception, match="project"):
         await tool(project=[])
+
+
+def definition_with(annotations: dict[str, Any] | None) -> ToolDef:
+    """One tool definition whose only interesting part is its annotations."""
+    return ToolDef(name="act", input_schema={"type": "object", "properties": {}}, annotations=annotations)
+
+
+def built_tool(annotations: dict[str, Any] | None) -> Tool[Any]:
+    session = _make_mock_session()
+    session.config = MCPServerConfig(name="srv", command="mcp-server")
+    return build_tools(session, [definition_with(annotations)])[0]
+
+
+def flags_of(tool: Tool[Any]) -> tuple[bool, bool, bool, bool]:
+    return (tool.read_only, tool.destructive, tool.idempotent, tool.open_world)
+
+
+class TestTheHintsOfAServer:
+    """What a server says about a tool reaches the tool it builds."""
+
+    def test_a_server_that_says_nothing_leaves_the_protocol_defaults(self) -> None:
+        # A tool nobody described is destructive and reaches the outside world.
+        assert flags_of(built_tool(None)) == (False, True, False, True)
+        assert flags_of(built_tool({})) == (False, True, False, True)
+
+    def test_a_reading_tool_is_read_only(self) -> None:
+        tool = built_tool({"readOnlyHint": True, "idempotentHint": True, "openWorldHint": False})
+
+        assert flags_of(tool) == (True, False, True, False)
+
+    def test_a_tool_that_only_adds_is_not_destructive(self) -> None:
+        # Neither a read nor a destroy, which is the third state the protocol allows.
+        tool = built_tool({"destructiveHint": False})
+
+        assert flags_of(tool) == (False, False, False, True)
+
+    def test_a_destructive_tool_stays_destructive(self) -> None:
+        assert flags_of(built_tool({"destructiveHint": True, "openWorldHint": True})) == (False, True, False, True)
+
+    @pytest.mark.parametrize(
+        "annotations",
+        [
+            {"readOnlyHint": True},
+            {"readOnly": True},
+            {"read_only": True},
+        ],
+    )
+    def test_a_hint_is_read_without_its_suffix_and_in_snake_case(self, annotations: dict[str, Any]) -> None:
+        # The protocol spells it readOnlyHint; a server that writes it otherwise is still read.
+        assert built_tool(annotations).read_only
+
+    def test_a_read_only_tool_is_never_destructive(self) -> None:
+        # A server that claims both is taken at its stricter word.
+        assert not built_tool({"readOnlyHint": True, "destructiveHint": True}).destructive
+
+    @pytest.mark.parametrize("value", ["true", 1, None, [], {"nested": True}])
+    def test_a_hint_that_is_not_a_boolean_is_ignored(self, value: Any) -> None:
+        # A wrong type says nothing about the call, so the default stands.
+        assert flags_of(built_tool({"readOnlyHint": value})) == (False, True, False, True)
+
+    def test_an_unknown_annotation_changes_nothing(self) -> None:
+        assert flags_of(built_tool({"title": "Act", "category": "write"})) == (False, True, False, True)
