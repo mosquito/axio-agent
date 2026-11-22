@@ -61,6 +61,25 @@ axio
 
 On first launch, press **Ctrl+P** to configure a transport and choose a model. Sessions and UI settings are stored in `~/.local/share/axio-tui/axio.db`.
 
+## While the agent runs
+
+A line above the input says what the run is doing and that it is still doing it: a spinner, the
+phase, the elapsed time, and whatever the model reported through `status_line`.
+
+```
+/ waiting for the model 4.2s
+| thinking 11.8s
+- running shell 0.6s - Checking the test suite
+```
+
+`waiting for the model` covers the time before the first token, which is the longest silence of
+a turn on a model that reasons.
+
+A message typed while the agent runs is queued, and it enters the conversation before the next
+turn rather than after the whole run. The agent reads the history again on each turn, so it
+sees the message on the next one. A message typed during the last turn of a run starts a new
+one, as before.
+
 ## Workspace instructions, skills and MCP
 
 TUI and REPL compose providers from `axio-tools-local` and `axio-tools-mcp`. Both load global and project `AGENTS.md`,

@@ -8,6 +8,7 @@ import json
 import logging
 from collections.abc import Callable, Generator, Iterable, Mapping
 from dataclasses import replace
+from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
 from time import monotonic
@@ -16,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 import aiohttp
 import aiosqlite
 from axio.agent import Agent
+from axio.blocks import TextBlock
 from axio.compaction import compact_context
 from axio.context import ContextStore, MemoryContextStore, SessionInfo
 from axio.events import (
@@ -367,6 +369,10 @@ _ROLE_LABELS: dict[ModelRole, str] = {
     ModelRole.VISION: "Vision",
 }
 
+#: Frames of the line that says a run is alive, and how often it is drawn.
+RUN_SPINNER = "|/-\\"
+RUN_STATUS_HZ = 8
+
 DB_PATH = Path.home() / ".local" / "share" / "axio-tui" / "axio.db"
 
 
@@ -556,6 +562,14 @@ class AgentApp(App[None]):
         self._file_before: dict[str, str | None] = {}
         self._tool_arg_streams: dict[str, ToolArgStream] = {}  # keyed by tool_use_id
         self._agent_emoji = ""
+        #: What the run is doing, and since when. Drawn on a timer, so the line keeps moving
+        #: while the model is quiet.
+        self._run_phase = ""
+        self._run_started = 0.0
+        self._run_frame = 0
+        self._run_timer: Timer | None = None
+        #: What the model said through `status_line`, shown beside the phase.
+        self._agent_message = ""
         self._tools_plugins: dict[str, ToolsPlugin] = {}
         self._nav_index: int | None = None
 
@@ -787,6 +801,7 @@ class AgentApp(App[None]):
                 selector=self._tool_selector,
                 transport=chat_transport,
                 last_iteration_message=LAST_ITERATION_MESSAGE,
+                before_turn=self._take_queued_input,
             )
 
             self._bind_workspace()
@@ -933,11 +948,45 @@ class AgentApp(App[None]):
         return sub_agent, context
 
     def _on_agent_status(self, message: str) -> None:
-        widget = self.query_one("#tui-status", Static)
-        widget.update(message)
-        widget.add_class("visible")
+        """What the model says it is doing, through the `status_line` tool."""
+        self._agent_message = message
+        self._draw_run_status()
+
+    def _start_run_status(self) -> None:
+        """Show that the run is alive, from the moment it starts.
+
+        Nothing arrives between the request and the first token, which is a long wait on a
+        model that reasons. Without this the screen stands still and says nothing.
+        """
+        self._run_started = monotonic()
+        self._agent_message = ""
+        self._run_phase = "waiting for the model"
+        self.query_one("#tui-status", Static).add_class("visible")
+        if self._run_timer is None:
+            self._run_timer = self.set_interval(1 / RUN_STATUS_HZ, self._draw_run_status)
+        self._draw_run_status()
+
+    def _draw_run_status(self) -> None:
+        """Redraw the line of the run. The spinner moving is what says the run is alive."""
+        if not self._is_running:
+            return
+        self._run_frame = (self._run_frame + 1) % len(RUN_SPINNER)
+        took = monotonic() - self._run_started
+        said = f" - {escape(self._agent_message)}" if self._agent_message else ""
+        self.query_one("#tui-status", Static).update(
+            f"{RUN_SPINNER[self._run_frame]} {self._run_phase} {took:.1f}s{said}"
+        )
+
+    def _set_run_phase(self, phase: str) -> None:
+        """Name what the run is doing now. The spinner says that it is still doing it."""
+        if phase != self._run_phase:
+            self._run_phase = phase
+            self._agent_message = ""
 
     def _hide_agent_status(self) -> None:
+        if self._run_timer is not None:
+            self._run_timer.stop()
+            self._run_timer = None
         self.query_one("#tui-status", Static).remove_class("visible")
 
     async def _refresh_token_totals(self) -> None:
@@ -1187,6 +1236,23 @@ class AgentApp(App[None]):
                 return await self._classified(request)
             case _:
                 return await prompt_permission(self, request)
+
+    async def _take_queued_input(self, iteration: int) -> None:
+        """Put what the user typed during the run into the context, before the turn reads it.
+
+        A turn reads the history again, so a message placed here reaches the model on the next
+        turn instead of waiting for the whole run to end. The first turn carries the task
+        itself, and the results of the previous turn are already stored by now, so no tool call
+        is separated from its result.
+        """
+        if iteration == 1:
+            return
+        while not self._pending_input.empty():
+            task, widget = self._pending_input.get_nowait()
+            widget.update(f"[bold]You:[/] {task}")
+            stamp = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+            await self._chat_context.append(Message(role="user", content=[TextBlock(text=f"[{stamp}] {task}")]))
+            await self._tell_classifier(task)
 
     async def _tell_classifier(self, task: str) -> None:
         """Give the classifier the task of the user, which is what a verdict rests on.
@@ -2043,6 +2109,7 @@ class AgentApp(App[None]):
                     selector=self._tool_selector,
                     transport=self._chat_transport,
                     last_iteration_message=LAST_ITERATION_MESSAGE,
+                    before_turn=self._take_queued_input,
                 )
             else:
                 self._agent.transport = self._chat_transport
@@ -2298,6 +2365,7 @@ class AgentApp(App[None]):
             return
 
         self._is_running = True
+        self._start_run_status()
         await self._tell_classifier(task)
         if self._should_compact():
             messages = await self._compact_with_progress()
@@ -2316,9 +2384,11 @@ class AgentApp(App[None]):
                     async for event in stream:
                         match event:
                             case ReasoningDelta(delta=delta):
+                                self._set_run_phase("thinking")
                                 self._agent_emoji = "🤔"
                                 await (await self._ensure_thinking()).add(delta)
                             case TextDelta(delta=delta):
+                                self._set_run_phase("writing the answer")
                                 self._agent_emoji = "💬"
                                 if self._thinking is not None:
                                     await self._thinking.collapse()
@@ -2336,6 +2406,7 @@ class AgentApp(App[None]):
                             case Citation(cited_text=cited, title=title, url=url):
                                 await self._write_text(_citation_markdown(title, cited, url))
                             case ToolUseStart(tool_use_id=tid, name=name) if name != "status_line":
+                                self._set_run_phase(f"running {name}")
                                 self._agent_emoji = "🔧"
                                 await self._update_status()
                                 await self._mount_tool_card(tid, name)
@@ -2362,6 +2433,7 @@ class AgentApp(App[None]):
                                         diff=self._tool_diff(name, inp),
                                     )
                             case IterationEnd(usage=usage):
+                                self._set_run_phase("waiting for the model")
                                 # One arm, or a turn that reasoned skips the status update below.
                                 if self._thinking is None and usage.reasoning_tokens:
                                     # Billed for reasoning and none streamed: the provider
