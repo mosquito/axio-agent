@@ -136,6 +136,20 @@ def render_output(content: str) -> Text:
     return text
 
 
+def effect_badge(*, read_only: bool, destructive: bool) -> Text:
+    """One word about what the call does, for the line of a card.
+
+    A destructive call is the one worth noticing, so it is the only one in red. A reading call
+    is named to say that it is safe to ignore. A call that changes something without
+    destroying it gets no badge, because the line is already full.
+    """
+    if read_only:
+        return Text(" read-only", style="blue")
+    if destructive:
+        return Text(" destructive", style="red")
+    return Text()
+
+
 class ToolCard(Collapsible):
     """One tool call: a live line while it runs, and its arguments and output when it ends.
 
@@ -167,9 +181,13 @@ class ToolCard(Collapsible):
     }
     """
 
-    def __init__(self, tool_use_id: str, name: str) -> None:
+    def __init__(self, tool_use_id: str, name: str, *, read_only: bool = False, destructive: bool = True) -> None:
         self.tool_use_id = tool_use_id
         self.tool_name = name
+        #: What the tool declares about the call, which the line says in one word. The defaults
+        #: are the defaults of a tool, so a call whose tool is unknown reads as destructive.
+        self.read_only = read_only
+        self.destructive = destructive
         #: The arguments as they stream, keyed by argument name.
         self.live_args: dict[str, str] = {}
         #: How the call ended. None while it runs.
@@ -246,16 +264,28 @@ class ToolCard(Collapsible):
 
     def draw_title(self) -> None:
         """Compose the one line that says what this call is or was doing."""
-        args = ", ".join(f"{key}={short(value, 30)}" for key, value in self.live_args.items())
-        tail = f" [dim]({args})[/]" if args else ""
+        title = Text()
         if self.status is None:
             frame = SPINNER[self.spinner_frame]
             took = f"{monotonic() - self.started_at:.1f}s"
-            self.title = f"[yellow]{frame} {self.tool_name}[/] [dim]running {took}[/]{tail}"
-            return
-        took = f"{self.elapsed:.1f}s"
-        code = f" exit {self.exit_code}" if self.exit_code else ""
-        if self.status:
-            self.title = f"[green]{self.tool_name}[/] [dim]{took}{code}[/]{tail}"
-            return
-        self.title = f"[red]{self.tool_name} failed[/] [dim]{took}{code}[/]{tail}"
+            title.append(f"{frame} {self.tool_name}", style="yellow")
+            title.append(f" running {took}", style="dim")
+        else:
+            took = f"{self.elapsed:.1f}s"
+            code = f" exit {self.exit_code}" if self.exit_code else ""
+            if self.status:
+                title.append(self.tool_name, style="green")
+            else:
+                title.append(f"{self.tool_name} failed", style="red")
+            title.append(f" {took}{code}", style="dim")
+
+        title.append_text(effect_badge(read_only=self.read_only, destructive=self.destructive))
+        if self.live_args:
+            flat_args = [
+                f"{key}={short(re.sub(r'\\s+', ' ', str(value)), 30)}" for key, value in self.live_args.items()
+            ]
+            title.append(f" ({', '.join(flat_args)})", style="dim")
+
+        # Textual declares `title` as a string and takes any ContentText, which a Text is:
+        # `CollapsibleTitle.label` converts it with `Content.from_text`.
+        self.title = title  # type: ignore[assignment]

@@ -10,6 +10,7 @@ from axio_tui.toolcard import (
     OUTPUT_CHARS,
     ToolCard,
     diff_for,
+    effect_badge,
     patched_content,
     render_diff,
     render_output,
@@ -210,3 +211,51 @@ class TestTheCard:
             await pilot.pause()
 
             assert not app.card.output_pane.display
+
+    async def test_arguments_with_markup_characters_do_not_crash(self) -> None:
+        app = CardApp("backlog__task_add")
+        async with app.run_test() as pilot:
+            app.card.set_arg("tags", '["docs", "packaging"]')
+            app.card.set_arg("body", "## Цель\n[some text]")
+            await pilot.pause(1 / 5)
+
+            assert "backlog__task_add" in app.card.title
+
+
+class TestTheEffectBadge:
+    """One word on the line of a card, about what the call does."""
+
+    def test_a_reading_call_says_so(self) -> None:
+        badge = effect_badge(read_only=True, destructive=False)
+
+        assert badge.plain == " read-only"
+        assert str(badge.style) == "blue"
+
+    def test_a_destructive_call_is_the_one_in_red(self) -> None:
+        badge = effect_badge(read_only=False, destructive=True)
+
+        assert badge.plain == " destructive"
+        assert str(badge.style) == "red"
+
+    def test_a_call_that_only_adds_gets_no_badge(self) -> None:
+        # It changes something and destroys nothing, and the line is already full.
+        assert effect_badge(read_only=False, destructive=False).plain == ""
+
+    def test_a_reading_call_is_never_called_destructive(self) -> None:
+        assert effect_badge(read_only=True, destructive=True).plain == " read-only"
+
+    async def test_the_card_carries_the_badge_of_its_tool(self) -> None:
+        app = CardApp()
+        app.card = ToolCard("t1", "read_file", read_only=True, destructive=False)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+
+            assert "read-only" in str(app.card.title)
+
+    async def test_a_card_of_an_unknown_tool_reads_as_destructive(self) -> None:
+        # The defaults of a tool, so nothing unknown looks harmless.
+        app = CardApp()
+        async with app.run_test() as pilot:
+            await pilot.pause()
+
+            assert "destructive" in str(app.card.title)

@@ -81,7 +81,7 @@ from axio_tui.transport_registry import RoleBinding, TransportRegistry
 from . import tools as _tools
 from .login import AccountScreen, LoginScreen, account_label, account_lines
 from .mcp import MCPScreen
-from .mode import DESCRIPTIONS, Mode, badge, cycle, parse, reads_only
+from .mode import DESCRIPTIONS, Mode, answer, badge, cycle, parse
 from .options import StartupOptions
 from .paths import ConfigPaths, ConfigurationPaths
 from .permissions import ConfigRuleStore, PermissionsScreen, prompt_permission
@@ -1109,10 +1109,24 @@ class AgentApp(App[None]):
         except OSError:
             self._file_before[path] = None
 
+    def _tool_by_name(self, name: str) -> Tool[Any] | None:
+        """The tool a call names, which is what declares the effects of that call."""
+        for tool in self._agent.get_tools() if self._agent is not None else self._active_tools:
+            if tool.name == name:
+                return tool
+        return None
+
     async def _mount_tool_card(self, tool_use_id: str, name: str) -> ToolCard | None:
         """Open a card for a call that starts, below the answer it interrupts."""
         await self._close_answer()
-        card = ToolCard(tool_use_id, name)
+        tool = self._tool_by_name(name)
+        card = ToolCard(
+            tool_use_id,
+            name,
+            # An unknown tool reads as destructive, which is the default of a tool.
+            read_only=tool.read_only if tool is not None else False,
+            destructive=tool.destructive if tool is not None else True,
+        )
         scroll = self.query_one("#log", VerticalScroll)
         if not scroll.is_attached:
             return None
@@ -1160,16 +1174,16 @@ class AgentApp(App[None]):
 
         A rule that denies the call is applied before this, so no mode can approve it.
         """
-        if self.mode is Mode.AUTO:
-            return Approval(decision="allow", lifetime="once")
-        if self.mode is Mode.PLAN:
-            if reads_only(request):
+        match answer(self.mode, request):
+            case "allow":
                 return Approval(decision="allow", lifetime="once")
-            raise GuardError(
-                f"Plan mode allows reading only, and {request.tool} changes something. "
-                "Report the change you would make, or ask the user to leave plan mode."
-            )
-        return await prompt_permission(self, request)
+            case "deny":
+                raise GuardError(
+                    f"Plan mode allows reading only, and {request.tool} changes something. "
+                    "Report the change you would make, or ask the user to leave plan mode."
+                )
+            case _:
+                return await prompt_permission(self, request)
 
     async def set_mode(self, mode: Mode) -> None:
         """Change what the application answers, and say so in the transcript."""

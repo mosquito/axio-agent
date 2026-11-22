@@ -7,6 +7,7 @@ the rules: a call a rule denies stays denied in every mode.
 from __future__ import annotations
 
 from enum import StrEnum
+from typing import Literal
 
 from axio.permission_policy import PermissionRequest
 
@@ -14,25 +15,32 @@ from axio.permission_policy import PermissionRequest
 class Mode(StrEnum):
     """What the application answers when a call needs permission."""
 
-    #: Ask the user. The default, because a call that gets this far changes something.
-    ASK = "ask"
-
-    #: Allow the call. The agent works without stopping, and nothing is confirmed.
+    #: Allow a call that destroys nothing, and confirm the rest. The default: the agent works
+    #: without stopping until it reaches something it cannot undo.
     AUTO = "auto"
+
+    #: Ask the user to confirm every call a rule does not cover.
+    ASK = "ask"
 
     #: Allow reading and deny every change.
     PLAN = "plan"
 
 
-#: The order `cycle` follows, from the safest answer to the one that asks nothing.
-ORDER = (Mode.ASK, Mode.AUTO, Mode.PLAN)
+#: The default mode when a session starts.
+DEFAULT = Mode.AUTO
+
+#: The order `cycle` follows, starting from the default mode.
+ORDER = (Mode.AUTO, Mode.ASK, Mode.PLAN)
 
 #: What each mode does, for the help line and the mode report.
 DESCRIPTIONS = {
     Mode.ASK: "confirm every call a rule does not cover",
-    Mode.AUTO: "allow those calls without asking",
+    Mode.AUTO: "allow a call that destroys nothing, and confirm the rest",
     Mode.PLAN: "allow reading and deny every change",
 }
+
+#: What a mode does with one call: run it, confirm it with the user, or refuse it.
+type Answer = Literal["allow", "ask", "deny"]
 
 #: The colour of each badge, which is the one place the mode is visible at a glance.
 COLOURS = {Mode.ASK: "cyan", Mode.AUTO: "yellow", Mode.PLAN: "green"}
@@ -57,5 +65,26 @@ def badge(mode: Mode) -> str:
 
 
 def reads_only(request: PermissionRequest) -> bool:
-    """The call only reads, and therefore changes nothing that plan mode protects."""
+    """The call only reads, and therefore changes nothing that plan mode protects.
+
+    The tool declares `read_only`, and its access descriptor may say the same. Either is
+    enough. A call with neither changes something, or says nothing about itself, and plan mode
+    treats those alike.
+    """
+    if request.read_only:
+        return True
     return bool(request.accesses) and all(access.operation == "read" for access in request.accesses)
+
+
+def answer(mode: Mode, request: PermissionRequest) -> Answer:
+    """What `mode` does with a call that no permission rule covers.
+
+    The flags come from the tool, which declares them. They are not a verified fact, so they
+    are used to ask less, never to allow what a rule denies: a rule is applied before this.
+    """
+    if mode is Mode.PLAN:
+        return "allow" if reads_only(request) else "deny"
+    if mode is Mode.AUTO:
+        # A call that destroys nothing can be undone or repeated, so it runs unattended.
+        return "ask" if request.destructive else "allow"
+    return "ask"

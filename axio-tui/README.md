@@ -168,12 +168,20 @@ current mode as a badge.
 
 | Mode | What happens to a call that needs permission |
 |---|---|
-| `ask` | The confirmation dialog opens. The default. |
-| `auto` | The call is allowed, and nothing is confirmed. |
+| `auto` | A call that destroys nothing runs. A destructive call opens the dialog. The default. |
+| `ask` | The confirmation dialog opens for every call. |
 | `plan` | A call that only reads is allowed. Any change is refused, and the model is told to report the change instead. |
 
-A rule that denies a call is applied before the mode, so no mode can approve it. Every
-session starts in `ask`: a mode that approves calls is not carried over from a previous one.
+Each mode reads what the tool declares about the call: `read_only`, `destructive`, and the
+other two flags of an MCP tool. A tool that declares nothing counts as destructive, so
+`auto` stops at it and `plan` refuses it.
+
+`destructive` is not the opposite of `read_only`. A call that appends a record changes
+something and destroys nothing, so `auto` runs it without a question while `plan` still
+refuses it.
+
+The flags are a declaration of the provider, not a verified fact, so a mode uses them to ask
+less and never to allow what a rule denies: a rule is applied before the mode.
 
 ## Reasoning
 
@@ -194,7 +202,8 @@ levels offers them straight away.
 Each call is a card. Its one line gives the tool, the arguments as they stream, a spinner
 while it runs, then the duration and the exit code of a command. The body holds the
 arguments, the output, and for `write_file` and `patch_file` a coloured unified diff of the
-change. A call that failed opens itself, because its line says only that it failed. A call
+change. The line also carries one word about the call: `read-only` in blue, or
+`destructive` in red. A call that changes something without destroying it gets no word. A call that failed opens itself, because its line says only that it failed. A call
 that succeeded stays folded, so a long output does not bury the conversation. Press **Enter**
 on a card with **Alt+Up** and **Alt+Down** to open the whole call in its own window.
 
