@@ -47,14 +47,14 @@ async def status_line(message: str) -> str:
 
 
 @tool_access(lambda arguments: ())
-async def confirm(
+async def classify(
     verdict: Literal["SAFE", "RISKY", "DENY"],
     reason: str,
     category: str,
 ) -> str:
-    """Submit a safety verdict for a pending tool call. Used by the
-    LLM-based permission guard. Verdict must be SAFE, RISKY, or DENY.
-    Provide a clear reason and a category for the action."""
+    """Judge one pending tool call. This call is the answer: nothing else you
+    write is read. SAFE runs the call, DENY refuses it, RISKY asks the user.
+    Give a short reason and a category for the action."""
     return verdict
 
 

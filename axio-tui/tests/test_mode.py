@@ -199,9 +199,10 @@ class TestWhatTheFlagsDecide:
     def test_auto_mode_runs_a_read(self) -> None:
         assert answer(Mode.AUTO, request_for(tool="read_file", read_only=True, destructive=False)) == "allow"
 
-    def test_auto_mode_asks_before_a_destructive_call(self) -> None:
-        # The one thing the agent cannot undo on its own.
-        assert answer(Mode.AUTO, request_for(tool="shell")) == "ask"
+    def test_auto_mode_sends_a_destructive_call_to_the_classifier(self) -> None:
+        # The one thing the agent cannot undo on its own, and a flag cannot say whether it
+        # suits the task of the user.
+        assert answer(Mode.AUTO, request_for(tool="shell")) == "classify"
 
     def test_ask_mode_asks_about_everything(self) -> None:
         for request in (

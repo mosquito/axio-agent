@@ -35,12 +35,13 @@ ORDER = (Mode.AUTO, Mode.ASK, Mode.PLAN)
 #: What each mode does, for the help line and the mode report.
 DESCRIPTIONS = {
     Mode.ASK: "confirm every call a rule does not cover",
-    Mode.AUTO: "allow a call that destroys nothing, and confirm the rest",
+    Mode.AUTO: "allow a call that destroys nothing, and let the classifier judge the rest",
     Mode.PLAN: "allow reading and deny every change",
 }
 
-#: What a mode does with one call: run it, confirm it with the user, or refuse it.
-type Answer = Literal["allow", "ask", "deny"]
+#: What a mode does with one call: run it, let the classifier judge it, confirm it with the
+#: user, or refuse it.
+type Answer = Literal["allow", "classify", "ask", "deny"]
 
 #: The colour of each badge, which is the one place the mode is visible at a glance.
 COLOURS = {Mode.ASK: "cyan", Mode.AUTO: "yellow", Mode.PLAN: "green"}
@@ -85,6 +86,7 @@ def answer(mode: Mode, request: PermissionRequest) -> Answer:
     if mode is Mode.PLAN:
         return "allow" if reads_only(request) else "deny"
     if mode is Mode.AUTO:
-        # A call that destroys nothing can be undone or repeated, so it runs unattended.
-        return "ask" if request.destructive else "allow"
+        # A call that destroys nothing can be undone or repeated, so it runs unattended. The
+        # classifier judges the rest against the task of the user, which no flag can say.
+        return "classify" if request.destructive else "allow"
     return "ask"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import json
 import logging
 from collections.abc import Callable, Generator, Iterable, Mapping
 from dataclasses import replace
@@ -85,7 +86,7 @@ from .mode import DESCRIPTIONS, Mode, answer, badge, cycle, parse
 from .options import StartupOptions
 from .paths import ConfigPaths, ConfigurationPaths
 from .permissions import ConfigRuleStore, PermissionsScreen, prompt_permission
-from .prompt import LAST_ITERATION_MESSAGE, SYSTEM_PROMPT
+from .prompt import CLASSIFIER_SYSTEM_PROMPT, LAST_ITERATION_MESSAGE, SYSTEM_PROMPT
 from .screens import ModelSelectScreen, PluginHubScreen, QuitDialog, SessionSelectScreen, ToolDetailScreen
 from .skills import SkillEntry, SkillsScreen, catalog_entries, instruction_entry, provider_entries
 from .sqlite_config import GLOBAL_PROJECT, ProjectConfig, connect_config
@@ -94,7 +95,7 @@ from .thinking import Thinking, ThinkingSelectScreen
 from .thinking import apply as apply_thinking
 from .thinking import read as read_thinking
 from .toolcard import DIFF_SOURCE_BYTES, FILE_TOOLS, ToolCard, diff_for
-from .tools import SUBAGENT_SYSTEM_PROMPT, confirm
+from .tools import SUBAGENT_SYSTEM_PROMPT, classify
 
 if TYPE_CHECKING:
     from axio_tools_local.provider import LocalBinding
@@ -1182,8 +1183,39 @@ class AgentApp(App[None]):
                     f"Plan mode allows reading only, and {request.tool} changes something. "
                     "Report the change you would make, or ask the user to leave plan mode."
                 )
+            case "classify":
+                return await self._classified(request)
             case _:
                 return await prompt_permission(self, request)
+
+    async def _classified(self, request: PermissionRequest) -> Approval:
+        """Let the classifier judge a destructive call, and report what it said.
+
+        The user is not in the loop here, so every verdict reaches the transcript. A
+        classifier that fails, answers nothing, or was never configured sends the call to the
+        user: silence does not approve anything.
+        """
+        classifier = self._guard_instances.get("llm")
+        assess = getattr(classifier, "assess", None)
+        tool = self._tool_by_name(request.tool)
+        if not callable(assess) or tool is None:
+            await self._write_meta(
+                f"[yellow]No classifier is configured, so {escape(request.tool)} needs your answer. "
+                "Set the Guard model role to let it judge calls.[/]"
+            )
+            return await prompt_permission(self, request)
+        try:
+            arguments = json.loads(request.arguments)
+        except ValueError:
+            arguments = {}
+        verdict = await assess(tool, **arguments)
+        await self._write_meta(f"[dim]classifier: {escape(verdict.verdict)} - {escape(verdict.reason)}[/]")
+        if verdict.verdict == "SAFE":
+            return Approval(decision="allow", lifetime="once")
+        if verdict.verdict == "DENY":
+            raise GuardError(f"The classifier refused {request.tool}: {verdict.reason}")
+        asked = replace(request, reason=f"{request.reason}\nClassifier: {verdict.reason}")
+        return await prompt_permission(self, asked)
 
     async def set_mode(self, mode: Mode) -> None:
         """Change what the application answers, and say so in the transcript."""
@@ -1216,6 +1248,10 @@ class AgentApp(App[None]):
         return select
 
     async def _permission_advice(self, tool: Tool[Any], arguments: Mapping[str, Any]) -> str:
+        if self.mode is Mode.AUTO:
+            # Auto mode asks the classifier itself, and the policy calls this before the
+            # prompt. Reviewing here as well would run the same model twice per call.
+            return ""
         if "llm" in self._disabled_guards or tool.name not in self._guard_tool_map.get("llm", set()):
             return ""
         reviewer = self._guard_instances.get("llm")
@@ -1240,8 +1276,8 @@ class AgentApp(App[None]):
                 from axio.context import MemoryContextStore as _MemCtx
 
                 guard_agent = Agent(
-                    system="You review tool calls for safety. Use the confirm tool to classify.",
-                    tools=[Tool(name="confirm", handler=confirm)],
+                    system=CLASSIFIER_SYSTEM_PROMPT,
+                    tools=[Tool(name="classify", handler=classify)],
                     transport=guard_transport,
                 )
                 guard_context = _MemCtx()

@@ -168,7 +168,7 @@ current mode as a badge.
 
 | Mode | What happens to a call that needs permission |
 |---|---|
-| `auto` | A call that destroys nothing runs. A destructive call opens the dialog. The default. |
+| `auto` | A call that destroys nothing runs. A destructive call goes to the classifier. The default. |
 | `ask` | The confirmation dialog opens for every call. |
 | `plan` | A call that only reads is allowed. Any change is refused, and the model is told to report the change instead. |
 
@@ -182,6 +182,35 @@ refuses it.
 
 The flags are a declaration of the provider, not a verified fact, so a mode uses them to ask
 less and never to allow what a rule denies: a rule is applied before the mode.
+
+### The classifier
+
+In `auto` mode a destructive call is judged by a classifier instead of by you. The classifier
+is the model of the **Guard** role, and it holds one tool, `classify`; that call is its answer.
+The main agent does not have that tool: an agent able to judge its own calls would be judging
+itself.
+
+| Verdict | What happens |
+|---|---|
+| `SAFE` | The call runs. |
+| `RISKY` | You are asked, with the reason of the classifier in the dialog. |
+| `DENY` | The call is refused, and the agent reads the reason. |
+
+Every verdict reaches the transcript, because you are not in the loop for it. A classifier
+that fails, answers nothing, or was never configured sends the call to you: silence approves
+nothing.
+
+The classifier keeps its own context between calls, separate from the conversation. It holds
+up to 100 judged calls, each as one record:
+
+```
+<unsafe_block>shell({"command": "make tests"})</unsafe_block><verdict>SAFE</verdict>
+```
+
+Everything inside `<unsafe_block>` is data, and its angle brackets are quoted so that a
+command cannot close the tag and state its own verdict. The output of tools never enters that
+context: a file or a web page the agent read could otherwise tell the classifier what to
+answer, through the very channel the classifier is there to watch.
 
 ## Reasoning
 
@@ -322,7 +351,6 @@ These tools are always available regardless of installed plugins:
 
 | Tool | Description |
 |---|---|
-| `confirm` | Submit an LLM review verdict; does not grant permission |
 | `status_line` | Update the TUI status bar from within the agent |
 | `subagent` | Spawn a nested agent with its own tools and context |
 | `vision` | Analyse an image file (requires a vision-capable model) |
