@@ -100,6 +100,8 @@ Use these commands in the input field or their equivalents in **Ctrl+P**:
 | `/config reload` | Reload instructions, skills, and automatic MCP connections |
 | `/mode [ask\|auto\|plan]` | Show or change how much the agent may do without asking |
 | `/thinking [level]` | Show or change the reasoning effort of the chat model |
+| `/login [transport]` | Sign an account in to the chat transport, or to the one you name |
+| `/logout [transport]` | Sign the account out of that transport |
 
 The skills window shows full descriptions and source paths or URIs. Filter by name,
 description, or source, then press **Enter** or **Open skill** to read the instructions.
@@ -256,6 +258,25 @@ These are pre-execution checks, not an OS sandbox. Paths are resolved again afte
 confirmation, but another process can still change the filesystem during execution.
 Running shell or Python code in the project directory does not restrict its effects
 to that directory.
+
+## Accounts
+
+A transport either reads a key from its settings or signs an account in. For every transport
+of the second kind, **Ctrl+P** offers `Sign in to {transport}`, and `Accounts ({transport})`
+once it is available. The same is reachable from the input field with `/login` and `/logout`,
+which act on the chat transport unless you name another one.
+
+The account in use is on the status line as `Account: <id>`. Click it to open the accounts of
+the chat transport, where you can sign another account in, select a saved one, or sign out.
+
+A transport that publishes a settings screen of its own is opened there, because that screen
+knows the provider and can take a pasted redirect URL over SSH. ChatGPT and Antigravity both
+have one, and the sections below describe them. A transport without one gets the generic
+sign-in dialog: it starts the sign-in the transport implements, waits for the browser, and
+reports the account or the error. That dialog cannot take a pasted redirect URL, because
+`TransportAuth.sign_in` has no hook for one.
+
+Changing an account needs the active run stopped.
 
 ## ChatGPT accounts
 

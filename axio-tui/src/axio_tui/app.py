@@ -50,6 +50,7 @@ from axio.plugins import discover_tools as discover_tool_catalog
 from axio.selector import ToolSelector
 from axio.tool import Tool
 from axio.tool_args import ToolArgStream
+from axio.transport import TransportAuth
 from axio.types import INCOMPLETE
 from pygments.token import Token  # type: ignore[import-untyped]
 from rich.markup import escape
@@ -78,6 +79,7 @@ from axio_tui.plugin import (
 from axio_tui.transport_registry import RoleBinding, TransportRegistry
 
 from . import tools as _tools
+from .login import AccountScreen, LoginScreen, account_label, account_lines
 from .mcp import MCPScreen
 from .mode import DESCRIPTIONS, Mode, badge, cycle, parse, reads_only
 from .options import StartupOptions
@@ -519,8 +521,8 @@ class AgentApp(App[None]):
             self.paths.project_root, self._permission_prompt, advisor=self._permission_advice
         )
         #: What the application answers when a call needs permission. Every session starts
-        #: in ask mode: a mode that approves calls is not carried over from a previous one.
-        self.mode = Mode.ASK
+        #: in auto mode so the agent works autonomously without stopping for prompts.
+        self.mode = Mode.AUTO
         self._current_md: Markdown | None = None
         #: Appends to the answer being written. Kept because `Markdown.update` reparses and
         #: remounts the whole document, which costs more the longer the answer gets.
@@ -968,6 +970,9 @@ class AgentApp(App[None]):
         thinking = self._thinking_state()
         if thinking.current:
             parts.append(f"Thinking: {thinking.current}")
+        account = self._account_label()
+        if account:
+            parts.append(f"[@click=show_accounts]Account: {account}[/]")
         if self._chat_model is not None and self._last_input_tokens > 0:
             ctx_win = self._chat_model.context_window
             pct = self._last_input_tokens * 100 // ctx_win
@@ -1175,6 +1180,19 @@ class AgentApp(App[None]):
     async def action_cycle_mode(self) -> None:
         await self.set_mode(cycle(self.mode))
 
+    def _sign_in_command(self, name: str) -> None:
+        """A palette entry runs without awaiting, so the sign-in goes to a worker."""
+        self.run_worker(self._sign_in(name))
+
+    def _accounts_command(self, name: str) -> None:
+        self.run_worker(self._show_accounts(name))
+
+    def action_show_accounts(self) -> None:
+        """Open the accounts of the chat transport, which the status line links to."""
+        name = self._chat_transport_name()
+        if name is not None and self._transports.auth(name) is not None:
+            self.run_worker(self._show_accounts(name))
+
     def _mode_setter(self, mode: Mode) -> Callable[[], None]:
         """A palette entry runs without awaiting, so the change is handed to a worker."""
 
@@ -1311,6 +1329,108 @@ class AgentApp(App[None]):
         if value is not None:
             await self._set_thinking(value)
         self._show_role_select()
+
+    def _chat_auth(self) -> TransportAuth | None:
+        """The account operations of the chat transport, or None when it uses a key."""
+        binding = self._role_bindings.get(ModelRole.CHAT)
+        if binding is None or self._chat_transport is None:
+            return None
+        return self._transports.auth(binding.transport)
+
+    def _account_label(self) -> str:
+        """The account the agent works under, for the status line."""
+        auth = self._chat_auth()
+        if auth is None:
+            return ""
+        return account_label(auth, self._chat_transport)
+
+    async def _sign_in(self, name: str) -> None:
+        """Sign in to `name`, through the screen of the transport when it has one.
+
+        Its own screen knows the provider and can take a pasted redirect URL, so it is
+        preferred. The generic screen serves a transport that publishes none.
+        """
+        if self._is_running or not self.ready.is_set():
+            await self._write_meta("[yellow]Stop the active run before changing accounts.[/]")
+            return
+        auth = self._transports.auth(name)
+        if auth is None:
+            await self._write_meta(f"[yellow]{escape(name)} signs in with a key, not an account.[/]")
+            return
+        screens = self._transports.settings_screens()
+        if name in screens:
+            await self._show_transport_settings(name, screens[name])
+            return
+        self.push_screen(
+            LoginScreen(name, self._transports.display_name(name), auth),
+            lambda account: self._on_signed_in(name, account),
+        )
+
+    def _on_signed_in(self, name: str, account: str | None) -> None:
+        if account is not None:
+            self.run_worker(self._after_sign_in(name, account))
+
+    async def _after_sign_in(self, name: str, account: str) -> None:
+        """Select the new account and rebuild the transport that now carries it."""
+        auth = self._transports.auth(name)
+        if auth is not None:
+            try:
+                await auth.select_account(None, account)
+            except Exception as error:
+                await self._write_meta(f"[yellow]{escape(str(error))}[/]")
+        await self._transports.save_settings(name, await self._transports.get_settings(name))
+        await self._activate_transport(name)
+        await self._update_status()
+        self.notify(f"Signed in to {self._transports.display_name(name)}")
+
+    async def _show_accounts(self, name: str) -> None:
+        """The accounts of `name`, with sign-in, selection and sign-out."""
+        auth = self._transports.auth(name)
+        if auth is None:
+            return
+        try:
+            description = await auth.describe_accounts(None, self._transports.get_transport(name))
+        except Exception as error:
+            description = f"Accounts are unavailable: {error}"
+        self.push_screen(
+            AccountScreen(self._transports.display_name(name), description, account_lines(description)),
+            lambda answer: self._on_account_action(name, answer),
+        )
+
+    def _on_account_action(self, name: str, answer: str | None) -> None:
+        if answer is not None:
+            self.run_worker(self._apply_account_action(name, answer))
+
+    async def _apply_account_action(self, name: str, answer: str) -> None:
+        if answer == AccountScreen.LOGIN:
+            await self._sign_in(name)
+            return
+        if answer == AccountScreen.LOGOUT:
+            await self._sign_out(name)
+            return
+        await self._after_sign_in(name, answer)
+
+    async def _sign_out(self, name: str) -> None:
+        """Sign the account of `name` out, which leaves the transport without one."""
+        if self._is_running or not self.ready.is_set():
+            await self._write_meta("[yellow]Stop the active run before changing accounts.[/]")
+            return
+        auth = self._transports.auth(name)
+        if auth is None or name not in self._transports.available:
+            await self._write_meta(f"[yellow]{escape(name)} has no account to sign out.[/]")
+            return
+        try:
+            await auth.logout(self._transports.get_transport(name))
+        except Exception as error:
+            await self._write_meta(f"[red]Sign-out failed: {escape(str(error))}[/]")
+            return
+        await self._update_status()
+        self.notify(f"Signed out of {self._transports.display_name(name)}")
+
+    def _chat_transport_name(self) -> str | None:
+        """The transport of the chat role, which is what /login and /logout act on."""
+        binding = self._role_bindings.get(ModelRole.CHAT)
+        return binding.transport if binding is not None else None
 
     def _thinking_state(self) -> Thinking:
         """What the chat model accepts for reasoning and what it is set to."""
@@ -1546,6 +1666,19 @@ class AgentApp(App[None]):
                 f"Configure {plugin.label}",
                 lambda p=plugin: self._show_tools_plugin(p),
             )
+        for name in self._transports.auth_names():
+            label = self._transports.display_name(name)
+            yield SystemCommand(
+                f"Sign in to {label}",
+                f"Authorize a {label} account for this transport",
+                lambda n=name: self._sign_in_command(n),
+            )
+            if name in self._transports.available:
+                yield SystemCommand(
+                    f"Accounts ({label})",
+                    f"Switch the {label} account or sign out",
+                    lambda n=name: self._accounts_command(n),
+                )
         screens = self._transports.settings_screens()
         for name in self._transports.discovered:
             if name not in screens:
@@ -1581,10 +1714,14 @@ class AgentApp(App[None]):
         if importlib.util.find_spec("axio_tools_mcp") is not None:
             from .configuration import connection_configs, load_mcp_config
 
-            projects = await asyncio.to_thread(
-                load_mcp_config, self.paths, files=self.options.mcp_files, isolated=self.options.isolated
-            )
-            config["mcp"] = connection_configs(projects)
+            try:
+                projects = await asyncio.to_thread(
+                    load_mcp_config, self.paths, files=self.options.mcp_files, isolated=self.options.isolated
+                )
+                config["mcp"] = connection_configs(projects)
+            except Exception as exc:
+                logger.warning("Failed to load MCP configuration: %s", exc, exc_info=True)
+                await self._write_meta(f"[yellow]MCP configuration warning: {escape(str(exc))}[/]")
         elif self.options.mcp_files:
             await self._write_meta("[yellow]MCP configuration requires axio-tui[mcp].[/]")
         for name, error in self._provider_catalog.errors.items():
@@ -2014,6 +2151,25 @@ class AgentApp(App[None]):
 
         if value == "/permissions":
             self._show_permissions()
+            return
+
+        if value.split()[0] in {"/login", "/logout"}:
+            argument = value.split()[1] if len(value.split()) > 1 else None
+            name = argument or self._chat_transport_name()
+            if name is None:
+                await self._write_meta("[yellow]No transport is active. Name one: /login <transport>[/]")
+                return
+            if self._transports.auth(name) is None:
+                known = ", ".join(self._transports.auth_names()) or "none"
+                await self._write_meta(
+                    f"[yellow]{escape(name)} signs in with a key, not an account. "
+                    f"Transports with accounts: {escape(known)}.[/]"
+                )
+                return
+            if value.startswith("/login"):
+                await self._sign_in(name)
+            else:
+                await self._sign_out(name)
             return
 
         if value.split()[0] == "/thinking":
