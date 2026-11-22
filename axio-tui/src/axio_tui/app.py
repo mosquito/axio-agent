@@ -6,7 +6,7 @@ import asyncio
 import importlib.util
 import logging
 from collections.abc import Generator, Iterable, Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import replace
 from enum import StrEnum
 from pathlib import Path
 from time import monotonic
@@ -53,6 +53,7 @@ from axio.tool_args import ToolArgStream
 from axio.types import INCOMPLETE
 from pygments.token import Token  # type: ignore[import-untyped]
 from rich.markup import escape
+from rich.text import Text
 from textual.app import App, ComposeResult, SystemCommand
 from textual.binding import Binding
 from textual.containers import Container, VerticalScroll
@@ -85,7 +86,8 @@ from .prompt import LAST_ITERATION_MESSAGE, SYSTEM_PROMPT
 from .screens import ModelSelectScreen, PluginHubScreen, QuitDialog, SessionSelectScreen, ToolDetailScreen
 from .skills import SkillEntry, SkillsScreen, catalog_entries, instruction_entry, provider_entries
 from .sqlite_config import GLOBAL_PROJECT, ProjectConfig, connect_config
-from .tools import SUBAGENT_SYSTEM_PROMPT, _short, confirm
+from .toolcard import DIFF_SOURCE_BYTES, FILE_TOOLS, ToolCard, diff_for
+from .tools import SUBAGENT_SYSTEM_PROMPT, confirm
 
 if TYPE_CHECKING:
     from axio_tools_local.provider import LocalBinding
@@ -161,58 +163,7 @@ def _citation_markdown(title: str | None, cited: str, url: str | None) -> str:
     return f" [{label}]({target})" if url else f" _[{label}]_"
 
 
-@dataclass
-class _ToolCallInfo:
-    name: str = ""
-    status: bool | None = None  # None=pending, True=ok, False=error
-    input: dict[str, Any] = field(default_factory=dict)
-    content: str = ""
-    live_args: dict[str, str] = field(default_factory=dict)  # live streaming args
-
-
-class _ThrottledStatic(Static):
-    """A Static that repaints at a fixed rate instead of once per change.
-
-    The reasoning pane and the tool line are written from the event stream, which delivers
-    deltas faster than a terminal shows them. A repaint per delta parsed the markup again and
-    refreshed the widget on every token, which starved the message loop and delayed input.
-    """
-
-    #: Repaints per second. Fast enough to read as live, slow enough to leave the loop free.
-    REPAINT_HZ = 20
-
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        #: What was last composed. Kept because Static gives no way to read it back.
-        self.shown = ""
-        self._shown_dirty = False
-        self._repaint_timer: Timer | None = None
-
-    def on_mount(self) -> None:
-        self._repaint_timer = self.set_interval(1 / self.REPAINT_HZ, self._repaint)
-        if not self._shown_dirty:
-            self._repaint_timer.pause()
-
-    def draw(self, content: str) -> None:
-        """Keep `content` as what this widget shows. The next tick puts it on screen."""
-        if content == self.shown:
-            return
-        self.shown = content
-        self._shown_dirty = True
-        if self._repaint_timer is not None:
-            self._repaint_timer.resume()
-
-    def _repaint(self) -> None:
-        """Draw what changed, and stop the timer while nothing does."""
-        if not self._shown_dirty:
-            if self._repaint_timer is not None:
-                self._repaint_timer.pause()
-            return
-        self._shown_dirty = False
-        self.update(self.shown)
-
-
-class _ThinkingWidget(Collapsible):
+class ThinkingWidget(Collapsible):
     """The model's reasoning, streamed as it arrives and kept in full afterwards.
 
     Expanded while the model reasons, and folded to one clickable line once the answer starts.
@@ -228,31 +179,31 @@ class _ThinkingWidget(Collapsible):
     TICK_HZ = 10
 
     DEFAULT_CSS = """
-    _ThinkingWidget {
+    ThinkingWidget {
         border: none;
         background: transparent;
         margin: 0;
         padding: 0;
     }
-    _ThinkingWidget > CollapsibleTitle {
+    ThinkingWidget > CollapsibleTitle {
         color: $text-muted;
         text-style: italic;
         padding: 0 1;
     }
-    _ThinkingWidget > Contents {
+    ThinkingWidget > Contents {
         border: none;
         padding: 0 0 0 2;
     }
     /* Rows of reasoning on screen. The rest is scrolled, not dropped. The pane streams
        beside the rest of the turn, and opens taller once it is there to be read. */
-    _ThinkingWidget #thinking-body {
+    ThinkingWidget #thinking-body {
         height: auto;
         max-height: 8;
     }
-    _ThinkingWidget #thinking-body.done {
+    ThinkingWidget #thinking-body.done {
         max-height: 20;
     }
-    _ThinkingWidget #thinking-body > Markdown {
+    ThinkingWidget #thinking-body > Markdown {
         margin: 0;
         color: $text-muted;
     }
@@ -344,78 +295,6 @@ class _ThinkingWidget(Collapsible):
             self.title = f"✻ thinking{cost}, not sent by the provider"
             return
         self.title = f"✻ thought for {self._elapsed:.1f}s{cost} · enter or click to expand"
-
-
-class _ToolStatusWidget(_ThrottledStatic):
-    """Single-line live-updating tool status tracker with clickable completed tools."""
-
-    DEFAULT_CSS = """
-    _ToolStatusWidget {
-        height: auto;
-        margin: 0;
-        padding: 0 1;
-    }
-    """
-
-    def __init__(self) -> None:
-        super().__init__("", classes="meta")
-        self._tools: dict[str, _ToolCallInfo] = {}  # keyed by tool_use_id
-
-    def track(self, tool_use_id: str, name: str) -> None:
-        self._tools[tool_use_id] = _ToolCallInfo(name=name)
-        self._refresh_content()
-
-    def update_arg(self, tool_use_id: str, event: ToolFieldStart | ToolFieldDelta | ToolFieldEnd) -> None:
-        """Update a field being streamed from ToolArgStream events."""
-        from axio.events import ToolFieldDelta, ToolFieldEnd, ToolFieldStart
-
-        if tool_use_id not in self._tools:
-            return
-        info = self._tools[tool_use_id]
-
-        if isinstance(event, ToolFieldStart):
-            # Start a new field
-            info.live_args[event.key] = ""
-        elif isinstance(event, ToolFieldDelta):
-            # Append to existing field
-            current = info.live_args.get(event.key, "")
-            info.live_args[event.key] = current + event.text
-        elif isinstance(event, ToolFieldEnd):
-            # Finalize field - convert to final value
-            pass  # Already updated via delta
-
-        self._refresh_content()
-
-    def complete(
-        self, tool_use_id: str, *, is_error: bool, content: str = "", tool_input: dict[str, Any] | None = None
-    ) -> None:
-        if tool_use_id in self._tools:
-            info = self._tools[tool_use_id]
-            info.status = not is_error
-            info.content = content
-            info.input = tool_input or {}
-        self._refresh_content()
-
-    def _refresh_content(self) -> None:
-        parts: list[str] = []
-        for tid, info in self._tools.items():
-            if info.status is None:
-                # Show live args while pending
-                args_parts = [f"{k}={_short(v, 30)}" for k, v in info.live_args.items()]
-                args_str = f" [dim]({', '.join(args_parts)})[/]" if args_parts else ""
-                parts.append(f"[yellow]{info.name} ⏳{args_str}[/]")
-            elif info.status:
-                parts.append(f"[@click=show_detail('{tid}')][green]{info.name} ✓[/][/]")
-            else:
-                parts.append(f"[@click=show_detail('{tid}')][red]{info.name} ✗[/][/]")
-        self.draw("[dim]tools:[/] " + "  ".join(parts))
-
-    def action_show_detail(self, tool_use_id: str) -> None:
-        info = self._tools.get(tool_use_id)
-        if info is None:
-            return
-        is_error = info.status is not None and not info.status
-        self.app.push_screen(ToolDetailScreen(info.name, info.input, info.content, is_error))
 
 
 class ModelRole(StrEnum):
@@ -520,6 +399,7 @@ class _ApplicationGuard(PermissionGuard):
     async def check(self, tool: Tool[Any], **kwargs: Any) -> dict[str, Any]:
         if tool.name in self.app._disabled_plugins:
             raise GuardError("Tool is disabled")
+        self.app._keep_file_before(tool.name, kwargs)
         for name, names in self.app._guard_tool_map.items():
             if name in self.app._disabled_guards or name in {"path", "llm"}:
                 continue
@@ -639,7 +519,7 @@ class AgentApp(App[None]):
         #: remounts the whole document, which costs more the longer the answer gets.
         self._md_stream: MarkdownStream | None = None
         self._declined = False
-        self._thinking: _ThinkingWidget | None = None
+        self._thinking: ThinkingWidget | None = None
         self._last_input_tokens = 0
         #: Context token totals, read on a timer. The event stream must not wait for the store.
         self._total_tokens = (0, 0)
@@ -659,7 +539,11 @@ class AgentApp(App[None]):
         self._selector_labels: dict[str, str] = {}
         self._active_selector: str | None = None
         self._log_handler: _RichLogHandler | None = None
-        self._tool_status: _ToolStatusWidget | None = None
+        #: The card of every tool call of this turn, keyed by tool_use_id.
+        self._tool_cards: dict[str, ToolCard] = {}
+        #: What a file held before a file tool changed it, keyed by path. Read by the
+        #: guard, because the content the tool replaced is gone by the time it reports.
+        self._file_before: dict[str, str | None] = {}
         self._tool_arg_streams: dict[str, ToolArgStream] = {}  # keyed by tool_use_id
         self._agent_emoji = ""
         self._tools_plugins: dict[str, ToolsPlugin] = {}
@@ -1106,7 +990,7 @@ class AgentApp(App[None]):
         self._current_md = None
         self._declined = False
 
-    async def _ensure_thinking(self) -> _ThinkingWidget:
+    async def _ensure_thinking(self) -> ThinkingWidget:
         """The widget this turn's reasoning goes to, mounted the first time there is any.
 
         Reasoning arrives before the answer, so the answer being written is closed first.
@@ -1117,13 +1001,13 @@ class AgentApp(App[None]):
         assert self._thinking is not None
         return self._thinking
 
-    async def _mount_thinking(self, *, before_answer: bool = False) -> _ThinkingWidget:
+    async def _mount_thinking(self, *, before_answer: bool = False) -> ThinkingWidget:
         """A thinking widget in the log, in front of the answer where the answer came first.
 
         Reasoning happens before the answer. The marker for reasoning a provider withheld is
         mounted once the answer is rendered, so it goes in front of that widget, not below it.
         """
-        self._thinking = _ThinkingWidget()
+        self._thinking = ThinkingWidget()
         scroll = self.query_one("#log", VerticalScroll)
         if not scroll.is_attached:
             return self._thinking
@@ -1180,22 +1064,60 @@ class AgentApp(App[None]):
         await scroll.mount(Static(content, classes="user-msg"))
         scroll.scroll_end(animate=False)
 
-    async def _ensure_tool_status(self) -> _ToolStatusWidget:
-        if self._tool_status is None:
-            await self._close_answer()
-            self._tool_status = _ToolStatusWidget()
-            scroll = self.query_one("#log", VerticalScroll)
-            if scroll.is_attached:
-                await scroll.mount(self._tool_status)
-                scroll.scroll_end(animate=False)
-        return self._tool_status
+    def _tool_diff(self, name: str, tool_input: Mapping[str, Any]) -> Text | None:
+        """The change a file tool made, or None for a tool that changed no file."""
+        if name not in FILE_TOOLS:
+            return None
+        path = str(tool_input.get("file_path", ""))
+        return diff_for(name, tool_input, self._file_before.pop(path, None))
+
+    def _keep_file_before(self, name: str, tool_input: Mapping[str, Any]) -> None:
+        """Read a file a tool is about to change, because the replaced content is then gone.
+
+        A file too large to hold, or one that cannot be read, leaves no snapshot and therefore
+        no diff. The call itself goes ahead either way.
+        """
+        if name not in FILE_TOOLS:
+            return
+        path = str(tool_input.get("file_path", ""))
+        if not path:
+            return
+        target = Path(path)
+        if not target.is_absolute():
+            target = self.paths.project_root / target
+        try:
+            if not target.is_file() or target.stat().st_size > DIFF_SOURCE_BYTES:
+                self._file_before[path] = None
+                return
+            self._file_before[path] = target.read_text()
+        except OSError:
+            self._file_before[path] = None
+
+    async def _mount_tool_card(self, tool_use_id: str, name: str) -> ToolCard | None:
+        """Open a card for a call that starts, below the answer it interrupts."""
+        await self._close_answer()
+        card = ToolCard(tool_use_id, name)
+        scroll = self.query_one("#log", VerticalScroll)
+        if not scroll.is_attached:
+            return None
+        self._tool_cards[tool_use_id] = card
+        await scroll.mount(card)
+        scroll.anchor()
+        return card
 
     async def _handle_tool_field_event(
         self, event: ToolFieldStart | ToolFieldDelta | ToolFieldEnd, tool_use_id: str
     ) -> None:
-        """Handle streaming tool field events to show live args in UI."""
-        w = await self._ensure_tool_status()
-        w.update_arg(tool_use_id, event)
+        """Show an argument of a call while it still streams."""
+        from axio.events import ToolFieldDelta, ToolFieldStart
+
+        card = self._tool_cards.get(tool_use_id)
+        if card is None:
+            return
+        if isinstance(event, ToolFieldStart):
+            card.set_arg(event.key, "")
+        elif isinstance(event, ToolFieldDelta):
+            card.set_arg(event.key, card.live_args.get(event.key, "") + event.text)
 
     async def _path_guard_prompt_fn(self, msg: str) -> str:
         async with self._guard_lock:
@@ -1401,23 +1323,21 @@ class AgentApp(App[None]):
                 if texts:
                     md = _Markdown("\n\n".join(texts))
                     await scroll.mount(md)
-                tool_blocks = [b for b in msg.content if isinstance(b, ToolUseBlock)]
-                if tool_blocks:
-                    w = _ToolStatusWidget()
-                    for b in tool_blocks:
-                        result_block = result_map.get(b.id)
-                        content_str = ""
-                        is_error = False
-                        if result_block is not None:
-                            is_error = result_block.is_error
-                            content_str = (
-                                result_block.content
-                                if isinstance(result_block.content, str)
-                                else "\n".join(tb.text for tb in result_block.content if isinstance(tb, TextBlock))
-                            )
-                        w.track(b.id, b.name)
-                        w.complete(b.id, is_error=is_error, content=content_str, tool_input=b.input)
-                    await scroll.mount(w)
+                for block in (b for b in msg.content if isinstance(b, ToolUseBlock)):
+                    result_block = result_map.get(block.id)
+                    content_str = ""
+                    is_error = False
+                    if result_block is not None:
+                        is_error = result_block.is_error
+                        content_str = (
+                            result_block.content
+                            if isinstance(result_block.content, str)
+                            else "\n".join(tb.text for tb in result_block.content if isinstance(tb, TextBlock))
+                        )
+                    card = ToolCard(block.id, block.name)
+                    await scroll.mount(card)
+                    # No diff: the file as it was before the call is not in the history.
+                    card.complete(is_error=is_error, content=content_str, tool_input=block.input, diff=None)
         scroll.scroll_end(animate=False)
 
     async def _replace_context(self, messages: list[Message]) -> None:
@@ -2035,11 +1955,9 @@ class AgentApp(App[None]):
                     async for event in stream:
                         match event:
                             case ReasoningDelta(delta=delta):
-                                self._tool_status = None
                                 self._agent_emoji = "🤔"
                                 await (await self._ensure_thinking()).add(delta)
                             case TextDelta(delta=delta):
-                                self._tool_status = None
                                 self._agent_emoji = "💬"
                                 if self._thinking is not None:
                                     await self._thinking.collapse()
@@ -2047,7 +1965,6 @@ class AgentApp(App[None]):
                             case Refusal(text=text, category=category, blocked_input=blocked):
                                 # Rendered, and not as ordinary text: a declined turn otherwise looked like the model
                                 # answering with nothing. The banner goes once, because a refusal arrives in fragments.
-                                self._tool_status = None
                                 self._agent_emoji = "🚫"
                                 if not self._declined:
                                     self._declined = True
@@ -2060,8 +1977,7 @@ class AgentApp(App[None]):
                             case ToolUseStart(tool_use_id=tid, name=name) if name != "status_line":
                                 self._agent_emoji = "🔧"
                                 await self._update_status()
-                                w = await self._ensure_tool_status()
-                                w.track(tid, name)
+                                await self._mount_tool_card(tid, name)
                                 # Start a new arg stream for this tool
                                 self._tool_arg_streams[tid] = ToolArgStream(tid)
                             case ToolInputDelta(tool_use_id=tid, partial_json=json_chunk):
@@ -2076,8 +1992,14 @@ class AgentApp(App[None]):
                                 content=content,
                                 input=inp,
                             ) if name != "status_line":
-                                w = await self._ensure_tool_status()
-                                w.complete(tid, is_error=is_error, content=content, tool_input=inp)
+                                card = self._tool_cards.get(tid)
+                                if card is not None:
+                                    card.complete(
+                                        is_error=is_error,
+                                        content=content,
+                                        tool_input=inp,
+                                        diff=self._tool_diff(name, inp),
+                                    )
                             case IterationEnd(usage=usage):
                                 # One arm, or a turn that reasoned skips the status update below.
                                 if self._thinking is None and usage.reasoning_tokens:
@@ -2095,7 +2017,6 @@ class AgentApp(App[None]):
                                     await self._write_meta(f"[red]Incomplete: {reason}[/]")
                                 else:
                                     await self._close_answer()
-                                self._tool_status = None
                             case Error(exception=exc):
                                 describe = getattr(self._agent.transport, "format_error", str)
                                 detail = describe(exc) if isinstance(exc, Exception) else type(exc).__name__
@@ -2119,7 +2040,7 @@ class AgentApp(App[None]):
             # Drain stale queued messages on cancellation or error
             while not self._pending_input.empty():
                 self._pending_input.get_nowait()
-            self._tool_status = None
+            self._tool_cards.clear()
             await self._close_thinking()
             await self._update_status()
             if cancelled:
@@ -2154,11 +2075,8 @@ class AgentApp(App[None]):
         if not children or self._nav_index >= len(children):
             return
         widget = children[self._nav_index]
-        if isinstance(widget, _ToolStatusWidget):
-            for tid, info in widget._tools.items():
-                if info.status is not None:
-                    widget.action_show_detail(tid)
-                    return
+        if isinstance(widget, ToolCard) and widget.status is not None:
+            self.push_screen(ToolDetailScreen(widget.tool_name, widget.tool_input, widget.content, widget.is_error))
 
     def action_nav_up(self) -> None:
         children = self._nav_children()
@@ -2199,7 +2117,7 @@ class AgentApp(App[None]):
     async def action_clear_log(self) -> None:
         await self._close_answer()
         await self.query_one("#log", VerticalScroll).remove_children()
-        self._tool_status = None
+        self._tool_cards.clear()
         # Removed with every other child, so what is left here is a detached widget. Dropped
         # rather than folded, because the pane it pointed at is gone with the rest of the log.
         self._thinking = None

@@ -16,7 +16,7 @@ from axio.tool_access import Access, tool_access
 from axio.transport import CompletionTransport
 
 
-def _short(value: Any, limit: int = 60) -> str:
+def short(value: Any, limit: int = 60) -> str:
     s = str(value)
     return s if len(s) <= limit else s[:limit] + "..."
 

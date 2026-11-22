@@ -6,7 +6,7 @@ from textual.app import App, ComposeResult
 from textual.containers import VerticalScroll
 from textual.widgets import Markdown
 
-from axio_tui.app import _ThinkingWidget
+from axio_tui.app import ThinkingWidget
 
 
 class _ThinkingApp(App[None]):
@@ -14,7 +14,7 @@ class _ThinkingApp(App[None]):
 
     def __init__(self) -> None:
         super().__init__()
-        self.widget = _ThinkingWidget()
+        self.widget = ThinkingWidget()
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="log"):
