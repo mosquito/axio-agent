@@ -1188,6 +1188,18 @@ class AgentApp(App[None]):
             case _:
                 return await prompt_permission(self, request)
 
+    async def _tell_classifier(self, task: str) -> None:
+        """Give the classifier the task of the user, which is what a verdict rests on.
+
+        Only what the user wrote. The output of tools stays out of that context.
+        """
+        remember = getattr(self._guard_instances.get("llm"), "remember_task", None)
+        if callable(remember):
+            try:
+                await remember(task)
+            except Exception:
+                logger.warning("The classifier did not keep the task", exc_info=True)
+
     async def _classified(self, request: PermissionRequest) -> Approval:
         """Let the classifier judge a destructive call, and report what it said.
 
@@ -2286,6 +2298,7 @@ class AgentApp(App[None]):
             return
 
         self._is_running = True
+        await self._tell_classifier(task)
         if self._should_compact():
             messages = await self._compact_with_progress()
             if messages is not None:

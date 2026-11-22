@@ -32,6 +32,7 @@ KEPT_CALLS = 100
 #: must not obey, so the text inside it cannot be allowed to close it.
 UNSAFE_OPEN, UNSAFE_CLOSE = "<unsafe_block>", "</unsafe_block>"
 VERDICT_OPEN, VERDICT_CLOSE = "<verdict>", "</verdict>"
+TASK_OPEN, TASK_CLOSE = "<task>", "</task>"
 
 
 def quoted(text: str) -> str:
@@ -157,6 +158,21 @@ class LLMGuard(PermissionGuard):
             await self.remember(call, verdict)
             return verdict
 
+    async def remember_task(self, task: str) -> None:
+        """Keep what the user asked for, so a verdict can rest on the task.
+
+        The same command suits one task and not another: removing a build directory is expected
+        when the user asked to clean the build. Only what the user wrote is kept here. The
+        output of tools is not: a file the agent read could otherwise tell the classifier what
+        to answer, through the channel the classifier is there to watch.
+        """
+        async with self._lock:
+            await self.context.append(
+                Message(role="user", content=[TextBlock(text=f"{TASK_OPEN}{quoted(task)}{TASK_CLOSE}")])
+            )
+            await self.context.append(Message(role="assistant", content=[TextBlock(text="Noted.")]))
+            await self.trim()
+
     async def remember(self, call: str, verdict: Confirm) -> None:
         """Keep one judged call, and drop the oldest when there are too many."""
         await self.context.append(
@@ -172,13 +188,21 @@ class LLMGuard(PermissionGuard):
                 ],
             )
         )
+        await self.trim()
+
+    async def trim(self) -> None:
+        """Drop the oldest records, in pairs.
+
+        A cut between a record and its answer would leave the first without the second, which
+        a provider refuses.
+        """
         history = await self.context.get_history()
-        if len(history) > KEPT_CALLS * 2:
-            # Cut whole pairs from the front, so the oldest call and its verdict leave together.
-            kept = history[len(history) - KEPT_CALLS * 2 :]
-            await self.context.clear()
-            for message in kept:
-                await self.context.append(message)
+        if len(history) <= KEPT_CALLS * 2:
+            return
+        kept = history[len(history) - KEPT_CALLS * 2 :]
+        await self.context.clear()
+        for message in kept:
+            await self.context.append(message)
 
     async def review(self, tool: Tool[Any], **kwargs: Any) -> str:
         result = await self.assess(tool, **kwargs)
