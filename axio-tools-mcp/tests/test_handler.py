@@ -14,11 +14,11 @@ from aiohttp_tiny_mcp import (
     TextContent,
     TextResourceContents,
 )
-from aiohttp_tiny_mcp.protocol.models import ToolDef
+from aiohttp_tiny_mcp.protocol.models import Hint, ToolDef
 from axio.tool import Tool
 
 from axio_tools_mcp.config import MCPServerConfig
-from axio_tools_mcp.handler import build_handler, build_tools
+from axio_tools_mcp.handler import build_handler, build_tools, spellings
 from axio_tools_mcp.session import MCPSession
 
 
@@ -382,6 +382,13 @@ class TestTheHintsOfAServer:
     def test_a_hint_is_read_without_its_suffix_and_in_snake_case(self, annotations: dict[str, Any]) -> None:
         # The protocol spells it readOnlyHint; a server that writes it otherwise is still read.
         assert built_tool(annotations).read_only
+
+    def test_the_names_come_from_the_protocol_enum(self) -> None:
+        # The protocol name is taken from the hint itself, so a later revision needs no change
+        # here. The other spellings are derived from it.
+        assert spellings(Hint.OPEN_WORLD) == ("openWorldHint", "openWorld", "open_world")
+        assert spellings(Hint.DESTRUCTIVE) == ("destructiveHint", "destructive")
+        assert all(next(iter(name.value)) == spellings(name)[0] for name in Hint)
 
     def test_a_read_only_tool_is_never_destructive(self) -> None:
         # A server that claims both is taken at its stricter word.

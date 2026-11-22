@@ -8,7 +8,7 @@ from types import MappingProxyType
 from typing import Any
 
 from aiohttp_tiny_mcp import CallToolResult, EmbeddedResource, TextContent, TextResourceContents
-from aiohttp_tiny_mcp.protocol.models import ToolDef
+from aiohttp_tiny_mcp.protocol.models import Hint, ToolDef
 from axio.tool import Tool
 
 from .session import MCPSession
@@ -16,16 +16,28 @@ from .session import MCPSession
 logger = logging.getLogger(__name__)
 
 
-def hint(annotations: Mapping[str, Any] | None, spellings: tuple[str, ...], *, default: bool) -> bool:
+def spellings(name: Hint) -> tuple[str, ...]:
+    """The names a server may use for one hint, the protocol name first.
+
+    The protocol name comes from the hint itself, so a later revision of it needs no change
+    here. The others follow for a server that drops the `Hint` suffix or writes snake case.
+    """
+    # `name.value` is the one-key mapping of the hint; its key is the protocol name.
+    protocol = str(next(iter(name.value)))
+    bare = protocol.removesuffix("Hint")
+    snake = "".join(f"_{letter.lower()}" if letter.isupper() else letter for letter in bare)
+    return tuple(dict.fromkeys((protocol, bare, snake)))
+
+
+def hint(annotations: Mapping[str, Any] | None, name: Hint, *, default: bool) -> bool:
     """One tool hint a server declared, or `default` when it declared none.
 
-    The protocol names a hint with the `Hint` suffix. A server that leaves the suffix out, or
-    writes the name in snake case, is read too. A value that is not a boolean is ignored and
-    reported, because a wrong type says nothing about the call.
+    A value that is not a boolean is ignored and reported, because a wrong type says nothing
+    about the call.
     """
     if annotations is None:
         return default
-    for spelling in spellings:
+    for spelling in spellings(name):
         if spelling not in annotations:
             continue
         value = annotations[spelling]
@@ -94,10 +106,10 @@ def build_tools(session: MCPSession, definitions: Iterable[ToolDef]) -> list[Too
                 handler=handler,
                 schema=MappingProxyType(dict(definition.input_schema)),
                 permission_identity=session.config.permission_identity,
-                read_only=hint(annotations, ("readOnlyHint", "readOnly", "read_only"), default=False),
-                destructive=hint(annotations, ("destructiveHint", "destructive"), default=True),
-                idempotent=hint(annotations, ("idempotentHint", "idempotent"), default=False),
-                open_world=hint(annotations, ("openWorldHint", "openWorld", "open_world"), default=True),
+                read_only=hint(annotations, Hint.READ_ONLY, default=False),
+                destructive=hint(annotations, Hint.DESTRUCTIVE, default=True),
+                idempotent=hint(annotations, Hint.IDEMPOTENT, default=False),
+                open_world=hint(annotations, Hint.OPEN_WORLD, default=True),
             )
         )
     return tools
