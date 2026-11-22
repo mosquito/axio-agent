@@ -159,94 +159,76 @@ agent = Agent(
 ## Saying what a tool does
 
 A tool carries three flags, and a caller reads them to decide whether to run the call without
-asking. `read_only` means the call changes nothing outside the process. `destructive` means it
-can destroy or overwrite something, or spend a resource. `idempotent` means the same call can
-be repeated safely.
+asking:
 
-The flags are not arguments of `Tool`. A tool knows its own implementation, and nothing
-outside it does, so only two places state them: the handler, or the tool class.
+| Flag | Default | Meaning |
+|---|---|---|
+| `destructive` | `True` | The call can destroy or overwrite something, or spend a resource. |
+| `read_only` | `False` | The call changes nothing outside the process. Setting it clears `destructive`. |
+| `idempotent` | `False` | The same call with the same arguments can be repeated safely. |
 
-Declare them on the handler. This also reaches a handler published as an `axio.tools` entry
-point, where the core builds the tool and the provider never sees the constructor:
+An undeclared tool counts as destructive, so a caller that approves calls on its own stops at
+anything whose author said nothing. Declare a reading tool where you build it:
 
 <!-- name: test_tool_safety -->
 ```python
-from axio import Tool, destructive_tool, read_only_tool
+from axio import ReadOnlyTool, Tool
 
 
-@read_only_tool
 async def count_lines(text: str) -> int:
     """Count the lines of a text."""
     return len(text.splitlines())
 
 
-@destructive_tool
 async def truncate(path: str) -> str:
     """Empty a file."""
     return f"emptied {path}"
 
 
-counter = Tool(name="count_lines", handler=count_lines)
+counter = Tool(name="count_lines", handler=count_lines, read_only=True, idempotent=True)
 emptier = Tool(name="truncate", handler=truncate)
 
-assert counter.read_only and counter.idempotent
-assert emptier.destructive and not emptier.idempotent
+assert counter.read_only and not counter.destructive
+assert emptier.destructive
 ```
 
-A provider that builds its own tools states the same through the two classes, which saves
-declaring it on every handler:
+`ReadOnlyTool` says the same in one word:
 
 <!-- name: test_tool_safety -->
 ```python
-from axio import DestructiveTool, ReadOnlyTool
+same = ReadOnlyTool(name="count_lines", handler=count_lines)
 
-
-async def search(query: str) -> str:
-    """Search the index."""
-    return f"hits for {query}"
-
-
-searched = ReadOnlyTool(name="search", handler=search)
-purged = DestructiveTool(name="purge", handler=truncate)
-
-assert searched.read_only and searched.idempotent
-assert purged.destructive
+assert (same.read_only, same.destructive, same.idempotent) == (True, False, True)
 ```
 
-Nothing else can set them, and a class that disagrees with its handler is a mistake rather
-than a choice:
+A destructive tool needs no class of its own: that is the default of every tool.
 
-<!-- name: test_tool_safety -->
+An entry point may carry a declared tool instead of a bare handler, which is how a reading
+tool keeps its flags on that path:
+
+```toml
+[project.entry-points."axio.tools"]
+count_lines = "mypkg.tools:count_lines_tool"
+```
+
 ```python
-import pytest
-
-with pytest.raises(TypeError, match="read_only"):
-    Tool(name="count_lines", handler=count_lines, read_only=True)  # type: ignore[arg-type]
-
-with pytest.raises(ValueError, match="declares the opposite"):
-    ReadOnlyTool(name="truncate", handler=truncate)
+count_lines_tool = ReadOnlyTool(name="count_lines", handler=count_lines)
 ```
 
-### Restating the effects for the surroundings
+The entry-point name keys the catalogue, so it must match the name of the tool.
 
-The handler and the class know the implementation. A caller can know more about the
-surroundings: a read-only filesystem makes a listing repeatable, and a sandbox makes a command
-harmless. `with_safety` returns a copy that says so, and leaves the tool it came from alone:
+A caller that knows the surroundings restates the flags with `dataclasses.replace`: a
+read-only filesystem makes a listing repeatable, and the author of the listing cannot know
+that.
 
 <!-- name: test_tool_safety -->
 ```python
 from dataclasses import replace
 
-from axio import Safety
-
-listing = Tool(name="count_lines", handler=count_lines)
-on_frozen_fs = listing.with_safety(replace(listing.safety, idempotent=True))
+on_frozen_fs = replace(counter, idempotent=True)
 
 assert on_frozen_fs.idempotent
-assert listing.safety == Safety(read_only=True, idempotent=True)
 ```
-
-Read the flags back together with `tool.safety` when a caller needs all three.
 
 ## Adding guards
 

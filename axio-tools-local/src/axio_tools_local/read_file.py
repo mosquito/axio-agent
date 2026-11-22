@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import os
+from typing import Any
 
 from axio.blocks import AudioBlock, AudioMediaType, ImageBlock, ImageMediaType, TextBlock, VideoBlock, VideoMediaType
 from axio.field import StrictStr
-from axio.tool import read_only_tool
+from axio.tool import ReadOnlyTool
 from axio.tool_access import file_access, tool_access
 
 from .patch_file import clear_patched
@@ -118,7 +119,6 @@ def _read_text(
     return result
 
 
-@read_only_tool
 @tool_access(file_access("read", "filename"))
 async def read_file(
     filename: StrictStr,
@@ -150,3 +150,7 @@ async def read_file(
         return _read_text(path, max_chars, binary_as_hex, start_line, end_line, line_numbers)
 
     return await asyncio.to_thread(_blocking)
+
+
+#: Published in the `axio.tools` entry points, where a bare handler would count as destructive.
+read_file_tool: ReadOnlyTool[Any] = ReadOnlyTool(name="read_file", handler=read_file)

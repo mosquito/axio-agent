@@ -115,9 +115,18 @@ class RefreshableToolProvider(Protocol):
 
 
 def tool_from_handler(name: str, handler: Any) -> Tool[Any]:
-    """Validate a plain async handler and preserve its concurrency setting."""
+    """Take a ready tool, or build one from a plain async handler.
+
+    An entry point may carry a tool the author already built, with its effects declared. A
+    bare async handler is still accepted, and the tool it builds counts as destructive, as
+    every undeclared tool does.
+    """
+    if isinstance(handler, Tool):
+        if handler.name != name:
+            raise TypeError(f"Entry point {name!r} declares tool {handler.name!r}; the names must match")
+        return handler
     if not callable(handler) or not inspect.iscoroutinefunction(handler):
-        raise TypeError("Expected an async tool handler")
+        raise TypeError("Expected a Tool or an async tool handler")
     return Tool(name=name, handler=handler, concurrency=getattr(handler, "_tool_concurrency", None))
 
 

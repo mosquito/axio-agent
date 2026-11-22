@@ -7,7 +7,6 @@ import time
 from collections.abc import AsyncGenerator
 
 from axio.field import StrictStr
-from axio.tool import destructive_tool
 from axio.tool_access import Access, tool_access
 
 
@@ -125,7 +124,6 @@ async def _shell_stream(
         yield ("stderr", f"[exit code: {returncode}]")
 
 
-@destructive_tool
 @tool_access(lambda arguments: (Access("execute", arguments.get("cwd", ".")),))
 async def shell(
     command: StrictStr,

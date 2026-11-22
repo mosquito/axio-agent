@@ -11,7 +11,7 @@ from functools import wraps
 from pathlib import Path
 from typing import Any, get_type_hints
 
-from axio import Agent, Tool
+from axio import Agent, ReadOnlyTool, Tool
 from axio.blocks import ToolResultBlock, ToolUseBlock
 from axio.instructions import Instruction, LoadedInstruction
 from axio.tool_access import Access
@@ -40,8 +40,17 @@ class LocalOptions:
     max_instruction_bytes: int = DEFAULT_MAX_BYTES
 
 
-def _bind_tool(handler: Callable[..., Awaitable[Any]], cwd: Path, parameter: str) -> Tool[Any]:
-    """Bind this provider's path parameter for both execution and effect reporting."""
+def _bind_tool(
+    handler: Callable[..., Awaitable[Any]],
+    cwd: Path,
+    parameter: str,
+    tool_class: type[Tool[Any]] = Tool,
+) -> Tool[Any]:
+    """Bind this provider's path parameter for both execution and effect reporting.
+
+    `tool_class` says what the tool does. The default is a destructive tool, which is what a
+    tool is until it says otherwise.
+    """
     signature = inspect.signature(handler)
     declaration = getattr(handler, "__axio_access__")
 
@@ -74,17 +83,17 @@ def _bind_tool(handler: Callable[..., Awaitable[Any]], cwd: Path, parameter: str
                 yield key, text
 
         setattr(call, "stream", bound_stream)
-    return Tool(name=handler.__name__, handler=call, access=access)
+    return tool_class(name=handler.__name__, handler=call, access=access)
 
 
 def local_tools(cwd: Path) -> list[Tool[Any]]:
     """Create stable tools whose relative paths use the supplied directory."""
     return [
-        _bind_tool(read_file, cwd, "filename"),
+        _bind_tool(read_file, cwd, "filename", ReadOnlyTool),
         _bind_tool(write_file, cwd, "file_path"),
         _bind_tool(patch_file, cwd, "file_path"),
-        _bind_tool(list_files, cwd, "directory"),
-        _bind_tool(search_files, cwd, "path"),
+        _bind_tool(list_files, cwd, "directory", ReadOnlyTool),
+        _bind_tool(search_files, cwd, "path", ReadOnlyTool),
         _bind_tool(shell, cwd, "cwd"),
         _bind_tool(run_python, cwd, "cwd"),
     ]

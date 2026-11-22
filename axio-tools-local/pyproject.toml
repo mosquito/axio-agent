@@ -18,13 +18,13 @@ dependencies = ["axio", "pyyaml>=6"]
 local = "axio_tools_local.provider:LocalToolProvider"
 
 [project.entry-points."axio.tools"]
-search_files = "axio_tools_local.file_search:search_files"
+search_files = "axio_tools_local.file_search:search_files_tool"
 shell = "axio_tools_local.shell:shell"
 run_python = "axio_tools_local.run_python:run_python"
 write_file = "axio_tools_local.write_file:write_file"
 patch_file = "axio_tools_local.patch_file:patch_file"
-read_file = "axio_tools_local.read_file:read_file"
-list_files = "axio_tools_local.list_files:list_files"
+read_file = "axio_tools_local.read_file:read_file_tool"
+list_files = "axio_tools_local.list_files:list_files_tool"
 
 
 [project.urls]
