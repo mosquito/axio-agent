@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import threading
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -21,7 +22,12 @@ if TYPE_CHECKING:
     from axio.tool import Tool
 
 
+logger = logging.getLogger(__name__)
+
 type PromptFn = Callable[[str], Awaitable[str]]
+
+#: Characters of a failure reported to the user. The whole of it goes to the log.
+REASON_LENGTH = 160
 
 
 #: How many judged calls the classifier keeps. Older ones are dropped: the context exists to
@@ -134,7 +140,8 @@ class LLMGuard(PermissionGuard):
                                 raise ValueError("Invalid review details")
                             return result
                         except Exception:
-                            return Confirm(verdict="RISKY", reason="Unparseable", category="unknown")
+                            logger.warning("The classifier answered %r, which is not a verdict", block.input)
+                            return Confirm(verdict="RISKY", reason="The verdict could not be read", category="unknown")
         return Confirm(verdict="RISKY", reason="No verdict provided", category="unknown")
 
     async def assess(self, tool: Tool[Any], **kwargs: Any) -> Confirm:
@@ -151,8 +158,15 @@ class LLMGuard(PermissionGuard):
             since = len(await forked.get_history())
             try:
                 await self.agent.run(f"{UNSAFE_OPEN}{quoted(call)}{UNSAFE_CLOSE}", forked)
-            except Exception:
-                verdict = Confirm(verdict="RISKY", reason="The classifier failed", category="unknown")
+            except Exception as error:
+                # The call still reaches the user, who needs to know why it was not judged.
+                logger.warning("The classifier failed to judge %s", call, exc_info=True)
+                detail = str(error).strip() or type(error).__name__
+                verdict = Confirm(
+                    verdict="RISKY",
+                    reason=f"The classifier failed: {detail[:REASON_LENGTH]}",
+                    category="unknown",
+                )
             else:
                 verdict = await self.extract_confirm(forked, since=since)
             await self.remember(call, verdict)

@@ -6,6 +6,7 @@ import asyncio
 from typing import Any, Literal
 
 import pytest
+from axio.agent import Agent
 from axio.blocks import TextBlock, ToolUseBlock
 from axio.context import MemoryContextStore
 from axio.exceptions import GuardError
@@ -13,7 +14,15 @@ from axio.messages import Message
 from axio.testing import StubTransport, make_text_response, make_tool_use_response
 from axio.tool import Tool
 
-from axio_tui_guards.guards import KEPT_CALLS, Confirm, LLMGuard, PathGuard, judged_call, quoted
+from axio_tui_guards.guards import (
+    KEPT_CALLS,
+    REASON_LENGTH,
+    Confirm,
+    LLMGuard,
+    PathGuard,
+    judged_call,
+    quoted,
+)
 
 # ---------------------------------------------------------------------------
 # Minimal stub handlers - no dependency on axio-tools-local
@@ -371,3 +380,47 @@ class TestTheTaskOfTheUser:
         history = await guard.context.get_history()
         assert len(history) == KEPT_CALLS * 2
         assert [message.role for message in history[:2]] == ["user", "assistant"]
+
+
+class TestAFailedClassifier:
+    """A classifier that cannot answer sends the call on, and says why."""
+
+    async def test_the_reason_names_the_failure(self) -> None:
+        # Without it the user reads "The classifier failed" and has nothing to act on.
+        class Broken:
+            def stream(self, messages: Any, tools: Any, system: Any) -> Any:
+                raise ConnectionError("Cannot connect to host api.example.com:443")
+
+        agent = Agent(system="", tools=[Tool(name="classify", handler=confirm)], transport=Broken())
+        guard = LLMGuard(agent, MemoryContextStore())
+
+        verdict = await guard.assess(Tool(name="shell", handler=confirm), verdict="SAFE", reason="r", category="c")
+
+        assert verdict.verdict == "RISKY"
+        assert "api.example.com" in verdict.reason
+
+    async def test_a_long_failure_is_cut(self) -> None:
+        class Verbose:
+            def stream(self, messages: Any, tools: Any, system: Any) -> Any:
+                raise RuntimeError("detail " * 200)
+
+        agent = Agent(system="", tools=[Tool(name="classify", handler=confirm)], transport=Verbose())
+        guard = LLMGuard(agent, MemoryContextStore())
+
+        verdict = await guard.assess(Tool(name="shell", handler=confirm), verdict="SAFE", reason="r", category="c")
+
+        assert len(verdict.reason) < REASON_LENGTH + 40
+
+    async def test_a_failure_is_still_remembered(self) -> None:
+        # The record keeps the shape of every other one, so the context stays readable.
+        class Broken:
+            def stream(self, messages: Any, tools: Any, system: Any) -> Any:
+                raise ConnectionError("no route")
+
+        agent = Agent(system="", tools=[Tool(name="classify", handler=confirm)], transport=Broken())
+        guard = LLMGuard(agent, MemoryContextStore())
+
+        await guard.assess(Tool(name="shell", handler=confirm), verdict="SAFE", reason="r", category="c")
+
+        history = await guard.context.get_history()
+        assert "<verdict>RISKY</verdict>" in text_of(history[1])
