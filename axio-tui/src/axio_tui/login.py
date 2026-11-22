@@ -24,6 +24,10 @@ NO_ACCOUNT = "Sign-in ended without an account."
 #: How a transport separates the fields of one account. Prose keeps its single spaces.
 FIELDS = re.compile(r"\s{2,}")
 
+#: Characters of an account id on the status line. An id can be a long hash, which fills the
+#: line and names nothing.
+ID_LENGTH = 12
+
 
 class LoginScreen(ModalScreen[str | None]):
     """Sign in to a transport that publishes no settings screen of its own.
@@ -180,10 +184,15 @@ def account_lines(description: str) -> tuple[str, ...]:
 def account_label(auth: TransportAuth, transport: Any) -> str:
     """The account the agent works under, for the status line.
 
-    Returns an empty string when the transport cannot name one, which is what an unsigned
-    transport does.
+    The email names the account to a person. The id behind it can be a long hash, so it is cut
+    and used only when there is no email. Returns an empty string when the transport names
+    neither, which is what an unsigned transport does.
     """
+    email = getattr(getattr(transport, "account", None), "email", "")
+    if isinstance(email, str) and email:
+        return email
     try:
-        return str(auth.account_id(transport))
+        account = str(auth.account_id(transport))
     except Exception:
         return ""
+    return account if len(account) <= ID_LENGTH else f"{account[:ID_LENGTH]}..."

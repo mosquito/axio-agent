@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -13,7 +14,7 @@ from axio_tools_local.paths import LocalPaths as Workspace
 from textual.widgets import Button, Input, Static
 
 from axio_tui.app import AgentApp, ModelRole
-from axio_tui.login import NO_ACCOUNT, AccountScreen, LoginScreen, account_label, account_lines
+from axio_tui.login import ID_LENGTH, NO_ACCOUNT, AccountScreen, LoginScreen, account_label, account_lines
 from axio_tui.options import StartupOptions
 
 
@@ -104,6 +105,23 @@ class TestReadingTheAccounts:
 
     def test_the_label_comes_from_the_transport(self) -> None:
         assert account_label(Account(account="acc-9"), object()) == "acc-9"
+
+    def test_an_email_names_the_account(self) -> None:
+        # The id of a transport can be a hash, which fills the status line and names nothing.
+        transport = SimpleNamespace(account=SimpleNamespace(email="someone@example.com"))
+
+        assert account_label(Account(account="917ecc82cc6f" * 4), transport) == "someone@example.com"
+
+    def test_a_long_id_is_cut(self) -> None:
+        transport = SimpleNamespace(account=SimpleNamespace(email=""))
+
+        label = account_label(Account(account="917ecc82cc6fd8e314a59cc4cc321f732"), transport)
+
+        assert label == "917ecc82cc6f..."
+        assert len(label) <= ID_LENGTH + 3
+
+    def test_a_short_id_is_left_alone(self) -> None:
+        assert account_label(Account(account="acc-1"), SimpleNamespace()) == "acc-1"
 
     def test_a_transport_that_cannot_name_an_account_gives_nothing(self) -> None:
         broken = Account()
