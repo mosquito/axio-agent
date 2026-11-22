@@ -11,7 +11,7 @@ from axio.tool_access import Access
 from textual.widgets import Input, Static
 
 from axio_tui.app import AgentApp
-from axio_tui.mode import DESCRIPTIONS, ORDER, Mode, answer, badge, cycle, parse, reads_only
+from axio_tui.mode import DEFAULT, DESCRIPTIONS, ORDER, Mode, answer, badge, cycle, parse, reads_only
 
 
 def request_for(
@@ -48,7 +48,7 @@ class TestTheModeItself:
         assert parse(name) is not None
 
     def test_a_name_that_is_not_a_mode_is_refused(self) -> None:
-        assert parse("yolo") is None
+        assert parse("reckless") is None
 
     def test_every_mode_has_a_badge_and_a_description(self) -> None:
         for mode in Mode:
@@ -143,7 +143,7 @@ class TestHowTheModeIsChanged:
             await asyncio.wait_for(app.ready.wait(), 5)
             prompt = app.query_one("#input", Input)
 
-            prompt.value = "/mode yolo"
+            prompt.value = "/mode reckless"
             await pilot.press("enter")
 
             assert app.mode is Mode.AUTO
@@ -250,3 +250,42 @@ class TestTheModeAndADestructiveCall:
                 await app._permission_prompt(request_for(Access("write", "/tmp/a"), tool="shell"))
 
             assert "plan mode" in str(error.value).lower()
+
+
+class TestTheYoloMode:
+    """One mode runs everything a rule does not deny, and asks nobody."""
+
+    def test_it_runs_a_destructive_call(self) -> None:
+        assert answer(Mode.YOLO, request_for(tool="shell")) == "allow"
+
+    def test_it_runs_a_call_that_declares_nothing(self) -> None:
+        assert answer(Mode.YOLO, request_for()) == "allow"
+
+    def test_it_never_asks_and_never_classifies(self) -> None:
+        for request in (
+            request_for(tool="read_file", read_only=True, destructive=False),
+            request_for(tool="append", destructive=False),
+            request_for(tool="shell"),
+        ):
+            assert answer(Mode.YOLO, request) == "allow"
+
+    def test_it_is_not_the_default(self) -> None:
+        # A mode that runs everything is chosen, never arrived at.
+        assert DEFAULT is not Mode.YOLO
+
+    def test_the_hotkey_reaches_it(self) -> None:
+        assert Mode.YOLO in ORDER
+        seen = [Mode.AUTO]
+        for _ in ORDER[1:]:
+            seen.append(cycle(seen[-1]))
+        assert Mode.YOLO in seen
+
+    def test_its_badge_is_red(self) -> None:
+        # The one mode where nothing stands between the agent and a command it cannot undo.
+        assert "red" in badge(Mode.YOLO)
+
+    def test_the_command_selects_it(self) -> None:
+        assert parse("yolo") is Mode.YOLO
+
+    def test_it_says_what_it_does(self) -> None:
+        assert "without asking" in DESCRIPTIONS[Mode.YOLO]

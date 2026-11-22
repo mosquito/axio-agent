@@ -188,6 +188,7 @@ current mode as a badge.
 | Mode | What happens to a call that needs permission |
 |---|---|
 | `auto` | A call that destroys nothing runs. A destructive call goes to the classifier. The default. |
+| `yolo` | Every call a rule does not deny runs. Nothing is asked and nothing is classified. |
 | `ask` | The confirmation dialog opens for every call. |
 | `plan` | A call that only reads is allowed. Any change is refused, and the model is told to report the change instead. |
 
@@ -198,6 +199,10 @@ other two flags of an MCP tool. A tool that declares nothing counts as destructi
 `destructive` is not the opposite of `read_only`. A call that appends a record changes
 something and destroys nothing, so `auto` runs it without a question while `plan` still
 refuses it.
+
+`yolo` is the one mode with nothing between the agent and a command it cannot undo: no
+question, no classifier, only the permission rules. Its badge is red, and a session never
+starts in it.
 
 The flags are a declaration of the provider, not a verified fact, so a mode uses them to ask
 less and never to allow what a rule denies: a rule is applied before the mode.
