@@ -15,7 +15,7 @@ from datetime import datetime
 from typing import Any, cast
 
 import aiodocker
-from axio.tool import CONTEXT, Tool
+from axio.tool import CONTEXT, ReadOnlyTool, Tool
 
 logger = logging.getLogger(__name__)
 
@@ -445,8 +445,8 @@ class DockerSandbox:
         return (
             Tool(name="shell", handler=shell, context=self),
             Tool(name="write_file", handler=write_file, context=self),
-            Tool(name="read_file", handler=read_file, context=self),
-            Tool(name="list_files", handler=list_files, context=self),
+            ReadOnlyTool(name="read_file", handler=read_file, context=self),
+            ReadOnlyTool(name="list_files", handler=list_files, context=self),
             Tool(name="run_python", handler=run_python, context=self),
             Tool(name="patch_file", handler=patch_file, context=self),
         )

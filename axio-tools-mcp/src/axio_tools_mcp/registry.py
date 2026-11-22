@@ -9,7 +9,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from axio.instructions import Instruction
-from axio.tool import Tool
+from axio.tool import ReadOnlyTool, Tool
 
 from .config import MCPServerConfig
 from .handler import build_tools
@@ -86,8 +86,8 @@ class MCPRegistry:
                     self._resources[config.name] = resources
                     tools.extend(
                         [
-                            Tool(name=f"{config.name}__list_resources", handler=resources.list_resources),
-                            Tool(name=f"{config.name}__read_resource", handler=resources.read_resource),
+                            ReadOnlyTool(name=f"{config.name}__list_resources", handler=resources.list_resources),
+                            ReadOnlyTool(name=f"{config.name}__read_resource", handler=resources.read_resource),
                         ]
                     )
                     try:
