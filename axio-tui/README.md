@@ -12,7 +12,10 @@ A full-featured terminal chat interface with session management, a plugin system
 
 - **Plugin system** - transports, tools, and guards discovered automatically via entry points
 - **Session management** - persistent SQLite-backed conversations; fork, switch, and resume sessions
-- **Streaming UI** - text and tool calls rendered incrementally as they arrive
+- **Streaming UI** - text appended to the answer as it arrives, never reparsed as a whole
+- **Modes** - ask, auto, or plan, so the agent asks for every change, for none, or may not change anything
+- **Tool cards** - one card per call with its arguments, duration, a coloured diff and the output
+- **Live reasoning** - the model's reasoning streamed in full and folded to one line you can open again
 - **Multi-transport** - switch between Anthropic, OpenAI, Nebius, Codex, or any registered backend at runtime
 - **Sub-agent support** - the `subagent` tool lets the agent spin up nested agent sessions
 - **Vision** - `vision` tool for image analysis (with compatible models)
@@ -95,6 +98,8 @@ Use these commands in the input field or their equivalents in **Ctrl+P**:
 | `/permissions` | Inspect and revoke chat or project permission rules |
 | `/instructions` or `/config` | Show instruction sources and redacted MCP configuration |
 | `/config reload` | Reload instructions, skills, and automatic MCP connections |
+| `/mode [ask\|auto\|plan]` | Show or change how much the agent may do without asking |
+| `/thinking [level]` | Show or change the reasoning effort of the chat model |
 
 The skills window shows full descriptions and source paths or URIs. Filter by name,
 description, or source, then press **Enter** or **Open skill** to read the instructions.
@@ -152,6 +157,48 @@ Stopping a stdio process can take up to five additional seconds before it is kil
 `/skills reload` and `/instructions reload` reload the workspace.
 Stop an active run before reconnecting MCP or changing accounts. Shell and MCP tools can
 access paths outside the workspace; instruction scopes do not provide filesystem isolation.
+
+## Modes
+
+The mode decides what happens to a call that no permission rule covers. Cycle it with
+**Ctrl+Y**, set it with `/mode`, or choose it in **Ctrl+P**. The status line carries the
+current mode as a badge.
+
+| Mode | What happens to a call that needs permission |
+|---|---|
+| `ask` | The confirmation dialog opens. The default. |
+| `auto` | The call is allowed, and nothing is confirmed. |
+| `plan` | A call that only reads is allowed. Any change is refused, and the model is told to report the change instead. |
+
+A rule that denies a call is applied before the mode, so no mode can approve it. Every
+session starts in `ask`: a mode that approves calls is not carried over from a previous one.
+
+## Reasoning
+
+A model that reasons streams its reasoning into a pane above the answer, with a spinner and
+the elapsed time. The answer folds the pane to one line that gives the time and the token
+count. The reasoning is kept whole: press **Enter** on the line or click it to read it again.
+A provider that charges for reasoning and sends none of it says so on that line.
+
+`/thinking` shows the reasoning effort of the chat model and the values it accepts.
+`/thinking <level>` sets it, and `/thinking default` returns the model to the effort its
+provider chooses. A model that takes a token budget instead of named levels accepts a number.
+The level is saved for that model, applied again when the model is selected or the
+application starts, and shown on the status line. Choosing a chat model that has named
+levels offers them straight away.
+
+## Tool calls
+
+Each call is a card. Its one line gives the tool, the arguments as they stream, a spinner
+while it runs, then the duration and the exit code of a command. The body holds the
+arguments, the output, and for `write_file` and `patch_file` a coloured unified diff of the
+change. A call that failed opens itself, because its line says only that it failed. A call
+that succeeded stays folded, so a long output does not bury the conversation. Press **Enter**
+on a card with **Alt+Up** and **Alt+Down** to open the whole call in its own window.
+
+The diff of a patch needs the file as it was, which the tool has already replaced by the time
+it reports. The application reads the file before the call. A file over 4 MiB, or one it
+cannot read, leaves no diff; the call itself goes ahead either way.
 
 ## Tool permissions
 

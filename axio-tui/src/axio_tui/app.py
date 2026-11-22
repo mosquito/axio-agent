@@ -87,6 +87,10 @@ from .prompt import LAST_ITERATION_MESSAGE, SYSTEM_PROMPT
 from .screens import ModelSelectScreen, PluginHubScreen, QuitDialog, SessionSelectScreen, ToolDetailScreen
 from .skills import SkillEntry, SkillsScreen, catalog_entries, instruction_entry, provider_entries
 from .sqlite_config import GLOBAL_PROJECT, ProjectConfig, connect_config
+from .thinking import DEFAULT as DEFAULT_THINKING
+from .thinking import Thinking, ThinkingSelectScreen
+from .thinking import apply as apply_thinking
+from .thinking import read as read_thinking
 from .toolcard import DIFF_SOURCE_BYTES, FILE_TOOLS, ToolCard, diff_for
 from .tools import SUBAGENT_SYSTEM_PROMPT, confirm
 
@@ -304,7 +308,6 @@ class ModelRole(StrEnum):
     SUBAGENT = "subagent"
     GUARD = "guard"
     VISION = "vision"
-    REASONING = "reasoning"
 
 
 class ModelRoleSelectScreen(ModalScreen[ModelRole | None]):
@@ -359,7 +362,6 @@ _ROLE_LABELS: dict[ModelRole, str] = {
     ModelRole.SUBAGENT: "Subagent",
     ModelRole.GUARD: "Guard",
     ModelRole.VISION: "Vision",
-    ModelRole.REASONING: "Reasoning",
 }
 
 DB_PATH = Path.home() / ".local" / "share" / "axio-tui" / "axio.db"
@@ -772,6 +774,7 @@ class AgentApp(App[None]):
             self._transports.bind_tools()
 
             self._chat_transport = chat_transport
+            await self._restore_thinking()
 
             self._agent = Agent(
                 system=SYSTEM_PROMPT,
@@ -962,6 +965,9 @@ class AgentApp(App[None]):
         if self._agent_emoji:
             parts.append(self._agent_emoji)
         parts.append(f"Model: {self._model_name}")
+        thinking = self._thinking_state()
+        if thinking.current:
+            parts.append(f"Thinking: {thinking.current}")
         if self._chat_model is not None and self._last_input_tokens > 0:
             ctx_win = self._chat_model.context_window
             pct = self._last_input_tokens * 100 // ctx_win
@@ -1246,8 +1252,6 @@ class AgentApp(App[None]):
                 models = self._transports.all_models()
             case ModelRole.VISION:
                 models = self._transports.all_models(Capability.vision)
-            case ModelRole.REASONING:
-                models = self._transports.all_models(Capability.reasoning)
             case _:
                 models = self._transports.all_models(Capability.tool_use)
         models = [(n, m) for n, m in models if n not in self._disabled_transports]
@@ -1274,6 +1278,7 @@ class AgentApp(App[None]):
                 self._chat_model = spec
                 self._model_name = spec.id
                 self.sub_title = spec.id
+                await self._restore_thinking()
             case ModelRole.VISION:
                 _tools.vision_transport = self._transports.make_transport(transport_name, spec)
             case ModelRole.GUARD:
@@ -1283,10 +1288,86 @@ class AgentApp(App[None]):
                     if instance is not None:
                         self._guard_instances["llm"] = instance
                         self._rebuild_agent_tools()
-            case ModelRole.COMPACT | ModelRole.SUBAGENT | ModelRole.REASONING:
+            case ModelRole.COMPACT | ModelRole.SUBAGENT:
                 pass  # stored in self._role_bindings, used on demand
         await self._update_status()
+        if role is ModelRole.CHAT and self._thinking_state().levels:
+            # The effort belongs to the model, so it is chosen where the model is.
+            self.push_screen(
+                ThinkingSelectScreen(self._model_name, self._thinking_state()),
+                self._on_thinking_for_chat_model,
+            )
+            return
+        self._show_role_select()
+
+    def _show_role_select(self) -> None:
         self.push_screen(ModelRoleSelectScreen(self._role_bindings), self._on_role_selected)
+
+    def _on_thinking_for_chat_model(self, value: str | None) -> None:
+        """Save the effort chosen with the model, then go back to the roles."""
+        self.run_worker(self._thinking_then_roles(value))
+
+    async def _thinking_then_roles(self, value: str | None) -> None:
+        if value is not None:
+            await self._set_thinking(value)
+        self._show_role_select()
+
+    def _thinking_state(self) -> Thinking:
+        """What the chat model accepts for reasoning and what it is set to."""
+        return read_thinking(self._chat_transport)
+
+    def _thinking_key(self) -> str | None:
+        """Where the effort of the chat model is saved, which is per model.
+
+        Returns None while no model is bound, because there is nothing to save it for.
+        """
+        binding = self._role_bindings.get(ModelRole.CHAT)
+        if binding is None:
+            return None
+        return f"thinking.{self._transports.encode(binding.transport, binding.model.id)}"
+
+    async def _restore_thinking(self) -> None:
+        """Apply the effort saved for the chat model, which a new transport does not carry."""
+        key = self._thinking_key()
+        if key is None or self._chat_transport is None:
+            return
+        saved = await self._config.get(key)
+        if not saved:
+            return
+        try:
+            apply_thinking(self._chat_transport, saved)
+        except ValueError as error:
+            # The model no longer accepts it, so the saved value is of no further use.
+            logger.info("Saved reasoning effort %r rejected: %s", saved, error)
+            await self._config.set(key, "")
+
+    async def _set_thinking(self, value: str) -> None:
+        """Set the effort of the chat model, save it for that model, and report it."""
+        if self._chat_transport is None:
+            await self._write_meta("[yellow]No model is active.[/]")
+            return
+        try:
+            state = apply_thinking(self._chat_transport, value)
+        except ValueError as error:
+            await self._write_meta(f"[yellow]{escape(str(error))}[/]")
+            return
+        key = self._thinking_key()
+        if key is not None:
+            await self._config.set(key, state.current or DEFAULT_THINKING)
+        await self._update_status()
+        await self._write_meta(f"[dim]{escape(state.report())}[/]")
+
+    def _show_thinking_select(self) -> None:
+        """Offer the levels of the chat model, which is what the dialog is for."""
+        state = self._thinking_state()
+        if not state.levels:
+            self.run_worker(self._write_meta(f"[dim]{escape(state.report())}[/]"))
+            return
+        self.push_screen(ThinkingSelectScreen(self._model_name, state), self._on_thinking_selected)
+
+    def _on_thinking_selected(self, value: str | None) -> None:
+        if value is not None:
+            self.run_worker(self._set_thinking(value))
 
     def _create_context(self, session_id: str | None = None) -> ContextStore:
         if self._context_backend is not None:
@@ -1454,6 +1535,8 @@ class AgentApp(App[None]):
         yield SystemCommand("Reload Workspace", "Reload instructions, skills and MCP", self._reload_workspace)
         yield SystemCommand("Manage Plugins", "Configure tools and guards", self._show_plugin_hub)
         yield SystemCommand("Permissions", "Inspect and revoke chat or project rules", self._show_permissions)
+        if self._thinking_state().levels:
+            yield SystemCommand("Reasoning Effort", "Set how hard the chat model thinks", self._show_thinking_select)
         for mode in Mode:
             if mode is not self.mode:
                 yield SystemCommand(f"Mode: {mode.upper()}", DESCRIPTIONS[mode].capitalize(), self._mode_setter(mode))
@@ -1750,6 +1833,7 @@ class AgentApp(App[None]):
             self._chat_model = cb.model
             self._model_name = cb.model.id
             self.sub_title = self._model_name
+            await self._restore_thinking()
             if self._agent is None:
                 self._rebuild_agent_tools()
                 self._agent = Agent(
@@ -1930,6 +2014,14 @@ class AgentApp(App[None]):
 
         if value == "/permissions":
             self._show_permissions()
+            return
+
+        if value.split()[0] == "/thinking":
+            argument = value[len("/thinking") :].strip()
+            if argument:
+                await self._set_thinking(argument)
+            else:
+                await self._write_meta(f"[dim]{escape(self._thinking_state().report())}[/]")
             return
 
         if value.split()[0] == "/mode":
