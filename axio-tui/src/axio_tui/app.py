@@ -868,8 +868,8 @@ class AgentApp(App[None]):
             parts.extend(f"~~`{g}`~~" for g in disabled_guards)
             lines.append(f"**Guards:** {', '.join(parts)}")
 
-        scroll = self.query_one("#log", VerticalScroll)
-        if not scroll.is_attached:
+        scroll = self._log_view()
+        if scroll is None or not scroll.is_attached:
             return
         await scroll.mount(_Markdown("\n".join(lines)))
         scroll.scroll_end(animate=False)
@@ -951,6 +951,15 @@ class AgentApp(App[None]):
         """What the model says it is doing, through the `status_line` tool."""
         self._agent_message = message
         self._draw_run_status()
+
+    def _log_view(self) -> VerticalScroll | None:
+        """The transcript, or None when it is gone.
+
+        A run can end while the application is closing, and the cleanup of that run must not
+        fail on a widget that is no longer mounted.
+        """
+        found = self.query("#log")
+        return found.first(VerticalScroll) if found else None
 
     def _run_status(self) -> Static | None:
         """The line of the run, or None when it is gone.
@@ -1093,8 +1102,8 @@ class AgentApp(App[None]):
         mounted once the answer is rendered, so it goes in front of that widget, not below it.
         """
         self._thinking = ThinkingWidget()
-        scroll = self.query_one("#log", VerticalScroll)
-        if not scroll.is_attached:
+        scroll = self._log_view()
+        if scroll is None or not scroll.is_attached:
             return self._thinking
         answer = self._current_md
         if before_answer and answer is not None and answer.is_attached:
@@ -1120,8 +1129,8 @@ class AgentApp(App[None]):
 
     async def _ensure_md(self) -> Markdown:
         if self._current_md is None:
-            scroll = self.query_one("#log", VerticalScroll)
-            if not scroll.is_attached:
+            scroll = self._log_view()
+            if scroll is None or not scroll.is_attached:
                 self._current_md = _Markdown("")
                 return self._current_md
             self._current_md = _Markdown("")
@@ -1134,8 +1143,8 @@ class AgentApp(App[None]):
     async def _write_meta(self, content: str) -> None:
         """Finish the answer, then mount a styled Static line."""
         await self._close_answer()
-        scroll = self.query_one("#log", VerticalScroll)
-        if not scroll.is_attached:
+        scroll = self._log_view()
+        if scroll is None or not scroll.is_attached:
             return
         await scroll.mount(Static(content, classes="meta"))
         scroll.scroll_end(animate=False)
@@ -1143,8 +1152,8 @@ class AgentApp(App[None]):
     async def _write_user(self, content: str) -> None:
         """Finish the answer, then mount a user message with distinct styling."""
         await self._close_answer()
-        scroll = self.query_one("#log", VerticalScroll)
-        if not scroll.is_attached:
+        scroll = self._log_view()
+        if scroll is None or not scroll.is_attached:
             return
         await scroll.mount(Static(content, classes="user-msg"))
         scroll.scroll_end(animate=False)
@@ -1196,8 +1205,8 @@ class AgentApp(App[None]):
             read_only=tool.read_only if tool is not None else False,
             destructive=tool.destructive if tool is not None else True,
         )
-        scroll = self.query_one("#log", VerticalScroll)
-        if not scroll.is_attached:
+        scroll = self._log_view()
+        if scroll is None or not scroll.is_attached:
             return None
         self._tool_cards[tool_use_id] = card
         await scroll.mount(card)
@@ -2489,8 +2498,13 @@ class AgentApp(App[None]):
         except Exception as exc:
             await self._write_meta(f"[red]Error: {exc}[/]")
         finally:
-            self._is_running = False
             self._agent_emoji = ""
+            if not self.is_running:
+                # The application is closing. Its widgets are going with it, and the run has
+                # nothing left to tell anyone.
+                self._is_running = False
+                return
+            self._is_running = False
             self._hide_agent_status()
             # Drain stale queued messages on cancellation or error
             while not self._pending_input.empty():
