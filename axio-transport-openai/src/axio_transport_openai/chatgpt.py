@@ -24,6 +24,7 @@ from axio.models import Capability, ModelRegistry, ModelSpec
 from axio.tool import Tool
 from axio.types import Usage
 from axio_responses import ResponsesAPIError, convert_messages, convert_tools
+from axio_responses.request import PROVIDER as OPENAI_PROVIDER
 
 from .app_auth import ChatGPTAuth
 from .chatgpt_images import ChatGPTImageTransport
@@ -54,9 +55,14 @@ def validate_block(block: ContentBlock, role: str, model: ModelSpec) -> None:
                 validate_block(part, "tool", model)
         return
     if isinstance(block, ProviderBlock) and role == "assistant":
+        # An item of another provider belongs to a conversation this account once had with
+        # that provider. The request builder drops it rather than replaying it, so a history
+        # carried over from another model stays usable here.
+        if block.provider != OPENAI_PROVIDER:
+            return
         # Web search history is supported by this route. Other hosted tool output
         # and injected tool declarations must not bypass current tool selection.
-        if block.provider == "openai" and block.kind == block.data.get("type") == "web_search_call":
+        if block.kind == block.data.get("type") == "web_search_call":
             return
     raise ValueError(f"ChatGPT subscription does not support {type(block).__name__} in {role} history.")
 

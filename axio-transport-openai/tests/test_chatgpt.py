@@ -678,3 +678,45 @@ def test_application_contract_preserves_explicit_account_selection() -> None:
     entry = TransportEntry.from_target("chatgpt", ChatGPTTransport)
     assert entry.auth is not None and not entry.auto_select
     assert not entry.supports_temperature and not entry.supports_max_tokens and not entry.supports_debug
+
+
+def test_history_of_another_provider_is_carried_over() -> None:
+    """A conversation started on another model stays usable after a switch.
+
+    Items of another provider belong to the conversation that account had with it. They are
+    dropped while the request is built rather than replayed, so the rest of the history,
+    including the text and the tool calls, still reaches this one.
+    """
+    history = [
+        Message(role="user", content=[TextBlock(text="what did we decide")]),
+        Message(
+            role="assistant",
+            content=[
+                ProviderBlock("google", "part", {"thoughtSignature": "opaque"}),
+                TextBlock(text="we decided to ship"),
+                ToolUseBlock("c", "echo", {"text": "x"}),
+            ],
+        ),
+        Message(role="user", content=[ToolResultBlock("c", "done")]),
+    ]
+
+    payload = build_chatgpt_payload(history, [], "", MODEL)
+
+    items = payload["input"]
+    assert any(item.get("type") == "function_call" for item in items)
+    assert "we decided to ship" in str(items)
+    # The opaque item of the other provider is not replayed to this one.
+    assert "thoughtSignature" not in str(items)
+
+
+def test_an_unknown_item_of_this_provider_is_still_rejected() -> None:
+    # Hosted tool output of this provider must not bypass the current tool selection.
+    history = [
+        Message(
+            role="assistant",
+            content=[ProviderBlock("openai", "image_generation_call", {"type": "image_generation_call"})],
+        )
+    ]
+
+    with pytest.raises(ValueError, match="does not support"):
+        build_chatgpt_payload(history, [], "", MODEL)
