@@ -151,9 +151,10 @@ new model IDs. `input_modalities` enables vision when it contains `image`;
 in payloads. Unsupported efforts raise `ValueError` before inference, including
 after `with_model()` changes the selected model. When the field is absent, an
 explicitly supplied reasoning-capable `ModelSpec` uses the generic effort levels.
-`context_window` is the configured
-context budget; `max_context_window` does not replace it. Positive
-`max_output_tokens` values are used when the server provides them.
+Axio uses `context_window` by default. To use the larger catalog limit for local
+history management, call `transport.with_model("gpt-6.3-astra", extended_context=True)`.
+This changes the budget for that transport only. Server limits still apply.
+Axio uses `max_output_tokens` when the catalog supplies a positive value.
 
 Missing metadata uses explicitly supplied `model_specs=[...]`, or generic token
 budgets when no override exists. The ChatGPT transport does not consult the static
@@ -171,8 +172,8 @@ Native Codex sessions instead send current function declarations in top-level `t
 
 `reasoning_effort` and `reasoning_summary` configure known reasoning models. The
 builder always sets `store=false` and `stream=true`; it exposes no arbitrary extra
-parameters or unsupported sampling/output limits. Audio, video, unsupported hosted
-tool history, and images without verified model support fail before inference.
+parameters or unsupported sampling/output limits. Plan sharing excludes audio and video.
+Native Codex sessions accept audio when the catalog lists `audio` in `input_modalities`.
 Embedding and realtime interfaces are not exposed.
 
 The subscription API also accepts inline `input_file` attachments, including PDF
@@ -183,6 +184,45 @@ raw Responses inputs can use `ChatGPTResponses` for inline files.
 
 See the [subscription route restrictions](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)
 and [account model discovery](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference).
+
+### GPT-6.3 Astra
+
+For ChatGPT, select `gpt-6.3-astra` from the account catalog. Set `reasoning_effort`
+to a listed level. For `ultra`, Axio uses the catalog effort for a single request.
+It does not start other agents. Native Codex maps `persistent` to `disabled`.
+This setting alone does not run the Codex scheduling loop.
+
+For the public Responses API, use an API key and the model in `OPENAI_MODELS`.
+The example builds a request without sending it.
+
+<!-- name: test_astra_request -->
+```python
+from axio import Message
+from axio_responses import video_reference
+from axio_transport_openai import OPENAI_MODELS, OpenAITransport
+
+transport = OpenAITransport(
+    model=OPENAI_MODELS["gpt-6.3-astra"],
+    api="responses",
+    extra_params={"reasoning": {"effort": "persistent"}},
+)
+message = Message("user", [video_reference("file-123")])
+payload = transport.build_payload([message], [], "")
+assert payload["reasoning"]["experimental"]["persistent"]["deadline"] == "24h"
+assert [tool["type"] for tool in payload["tools"]] == ["video_read", "clock"]
+```
+
+[Persistent reasoning](https://developers.openai.com/api/docs/guides/persistent-reasoning)
+can increase token use. Set the HTTP session timeout and the agent iteration limit
+for the task. The 24-hour deadline does not change those limits.
+
+For [video](https://developers.openai.com/api/docs/guides/tools-video-understanding),
+upload the file with purpose `user_data` and replace `file-123` with its ID.
+Keep the file for follow-up requests. Delete it after the last request.
+For [audio](https://developers.openai.com/api/docs/guides/audio-understanding),
+use an `AudioBlock` in a user message or a tool result. Use WAV, MP3, M4A, Ogg,
+or WebM. The data URL must fit within 50 MiB. Put raw PCM in a WAV container
+to supply its sample rate.
 
 ### ChatGPT image generation
 

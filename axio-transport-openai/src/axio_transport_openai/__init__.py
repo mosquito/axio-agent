@@ -39,7 +39,7 @@ from axio_responses import Responses, ResponsesAPIError, convert_messages, conve
 from axio_sse import Payload, Wire, payloads
 
 from .audio import AudioAPI, OpenAISTTTransport, OpenAITTSTransport
-from .chatgpt import ChatGPTTransport
+from .chatgpt import ChatGPTTransport, enable_persistent_reasoning
 from .chatgpt_images import ChatGPTImageTransport
 from .chatgpt_models import CHATGPT_IMAGE_MODELS, ChatGPTImageModel
 from .chatgpt_tools import ChatGPTImageTools
@@ -89,6 +89,14 @@ OPENAI_MODELS: ModelRegistry = ModelRegistry(
             capabilities=_VRT,
             input_cost=0.10,
             output_cost=0.50,
+        ),
+        ModelSpec(
+            id="gpt-6.3-astra",
+            context_window=1_050_000,
+            max_output_tokens=128_000,
+            capabilities=_VRT | {Capability.audio, Capability.video},
+            input_cost=8.0,
+            output_cost=40.0,
         ),
         # GPT-5.6 family (9 July 2026). The tiers differ only in price, except
         # gpt-5.6-cyber, which has a smaller window.
@@ -682,7 +690,10 @@ class OpenAITransport(CompletionTransport, EmbeddingTransport):
         tools and reasoning together, which is the reason to prefer it. /v1/chat/completions
         refuses that pair outright for a model that reasons.
         """
-        instructions, items = convert_messages(messages, system)
+        caps = self.model.capabilities
+        instructions, items = convert_messages(
+            messages, system, audio=Capability.audio in caps, video=Capability.video in caps
+        )
         payload: dict[str, Any] = {
             "model": self.model.id,
             "input": items,
@@ -704,7 +715,17 @@ class OpenAITransport(CompletionTransport, EmbeddingTransport):
             payload["tools"] = convert_tools(tools)
             payload["tool_choice"] = "auto"
             payload["parallel_tool_calls"] = True
+        if Capability.video in caps and any(
+            part.get("type") == "input_video_reference"
+            for item in items
+            if item.get("role") == "user"
+            for part in item["content"]
+        ):
+            payload.setdefault("tools", []).append({"type": "video_read", "execution": "server"})
         self._apply_extra(payload)
+        reasoning = payload.get("reasoning")
+        if isinstance(reasoning, dict) and reasoning.get("effort") == "persistent":
+            enable_persistent_reasoning(payload)
         return payload
 
     async def _parse_sse(self, resp: aiohttp.ClientResponse) -> AsyncIterator[StreamEvent]:

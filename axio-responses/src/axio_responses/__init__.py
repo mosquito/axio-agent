@@ -34,7 +34,7 @@ from .reader import (
     StreamFailure,
     TextDeltaEvent,
 )
-from .request import STOP_REASONS, convert_messages, convert_tools, tool_output
+from .request import STOP_REASONS, convert_messages, convert_tools, tool_output, video_reference
 
 __all__ = [
     "STOP_REASONS",
@@ -70,4 +70,5 @@ __all__ = [
     "convert_messages",
     "convert_tools",
     "tool_output",
+    "video_reference",
 ]

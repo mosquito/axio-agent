@@ -720,3 +720,44 @@ def test_an_unknown_item_of_this_provider_is_still_rejected() -> None:
 
     with pytest.raises(ValueError, match="does not support"):
         build_chatgpt_payload(history, [], "", MODEL)
+
+
+async def test_astra_catalog_and_payload(transport: ChatGPTTransport, server: Server) -> None:
+    slug = "gpt-6.3-astra"
+    server.catalogs["token-a"] = [
+        api_entry(slug)
+        | {
+            "context_window": 272_000,
+            "input_modalities": ["text", "image", "audio"],
+            "supported_reasoning_levels": [{"effort": level} for level in ("high", "max", "ultra", "persistent")],
+            "multi_agent_reasoning_effort": "high",
+        }
+    ]
+    await transport.fetch_models()
+    selected = transport.with_model(slug, extended_context=True)
+    assert selected.model is not None and selected.model.context_window == 872_000
+    assert transport.model is not None and transport.model.context_window == 272_000
+    selected.reasoning_effort = "ultra"
+    assert selected.build_payload([], [], "")["reasoning"]["effort"] == "high"
+    selected.reasoning_effort = "persistent"
+    audio = AudioBlock("audio/mp3", b"abc")
+    history = [
+        Message("user", [audio]),
+        Message("assistant", [ProviderBlock("openai", "reasoning_deadline", {"type": "reasoning_deadline"})]),
+        Message("user", [ToolResultBlock("call", [audio])]),
+    ]
+    assert Capability.audio not in selected.model.capabilities
+    with pytest.raises(ValueError, match="AudioBlock"):
+        selected.build_payload(history, [tool()], "")
+    model = parse_models({"models": server.catalogs["token-a"]}, {}, native=True)[0]
+    audio_payload = build_chatgpt_payload(history, [], "", model, native=True)
+    part = {"type": "input_audio", "audio_url": "data:audio/mpeg;base64,YWJj"}
+    assert audio_payload["input"][0]["content"] == audio_payload["input"][2]["output"] == [part]
+    payload = selected.build_payload(history[1:2], [tool()], "")
+    assert payload["input"][0]["type"] == "additional_tools"
+    assert payload["input"][1]["type"] == "reasoning_deadline"
+    assert payload["reasoning"] == {"summary": "auto", "experimental": {"persistent": {"deadline": "24h"}}}
+    assert payload["tools"] == [{"type": "clock"}]
+    native = build_chatgpt_payload([], [], "", selected.model, reasoning_effort="persistent", native=True)
+    assert native["reasoning"]["effort"] == "disabled"
+    assert "tools" not in native

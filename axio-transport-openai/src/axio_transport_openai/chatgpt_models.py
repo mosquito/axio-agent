@@ -12,7 +12,9 @@ from typing import Any
 from axio.models import Capability, ModelRegistry, ModelSpec
 
 # These are capabilities of the implemented transport, not assertions about a model.
-SUPPORTED_CAPABILITIES = frozenset({Capability.text, Capability.vision, Capability.reasoning, Capability.tool_use})
+SUPPORTED_CAPABILITIES = frozenset(
+    {Capability.text, Capability.vision, Capability.audio, Capability.reasoning, Capability.tool_use}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,6 +32,10 @@ class ChatGPTModel(ModelSpec):
     display_name: str = ""
     visibility: str = ""
     metadata: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}), repr=False, compare=False)
+
+    @property
+    def max_context_window(self) -> int:
+        return max(self.context_window, token_limit(self.metadata, "max_context_window", self.context_window))
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,10 +78,13 @@ def model_capabilities(entry: Mapping[str, Any], fallback: ModelSpec) -> frozens
     caps = set(fallback.capabilities & SUPPORTED_CAPABILITIES) | {Capability.text, Capability.tool_use}
     if "input_modalities" in entry:
         caps.discard(Capability.vision)
+        caps.discard(Capability.audio)
         modalities = entry["input_modalities"]
         if isinstance(modalities, list):
             if "image" in modalities:
                 caps.add(Capability.vision)
+            if "audio" in modalities:
+                caps.add(Capability.audio)
     if "supported_reasoning_levels" in entry:
         caps.discard(Capability.reasoning)
         levels = entry["supported_reasoning_levels"]
@@ -93,7 +102,7 @@ def token_limit(entry: Mapping[str, Any], key: str, fallback: int) -> int:
     return value if type(value) is int and value > 0 else fallback
 
 
-def parse_models(body: Any, known: Mapping[str, ModelSpec]) -> tuple[ChatGPTModel, ...]:
+def parse_models(body: Any, known: Mapping[str, ModelSpec], *, native: bool = False) -> tuple[ChatGPTModel, ...]:
     """Validate the documented catalog shape and retain server order and hidden entries."""
     if not isinstance(body, dict) or not isinstance(body.get("models"), list):
         raise ValueError("ChatGPT model catalog must contain a models array.")
@@ -109,12 +118,16 @@ def parse_models(body: Any, known: Mapping[str, ModelSpec]) -> tuple[ChatGPTMode
             raise ValueError(f"Duplicate ChatGPT model slug: {slug}")
         seen.add(slug)
         spec = known.get(slug, ModelSpec(slug))
+        caps = model_capabilities(entry, spec)
+        if not native:
+            # Plan sharing excludes audio even when the model accepts it.
+            caps = caps - {Capability.audio}
         result.append(
             ChatGPTModel(
                 id=slug,
                 display_name=entry["display_name"],
                 visibility=entry["visibility"],
-                capabilities=model_capabilities(entry, spec),
+                capabilities=caps,
                 context_window=token_limit(entry, "context_window", spec.context_window),
                 max_output_tokens=token_limit(entry, "max_output_tokens", spec.max_output_tokens),
                 metadata=MappingProxyType(deepcopy(entry)),
