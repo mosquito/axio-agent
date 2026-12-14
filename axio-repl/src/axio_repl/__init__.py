@@ -59,6 +59,7 @@ from axio.tool import Tool
 from axio.tool_args import ToolArgStream
 from axio.transport import TransportEntry, TransportError, discover_transports, select_transport_model
 from axio.types import INCOMPLETE
+from axio.usage import format_usage
 
 from .paths import ConfigPaths
 from .presentation import describe_local_skills, describe_mcp, explain_config
@@ -406,7 +407,10 @@ async def run_prompt(agent: Agent, ctx: MemoryContextStore, prompt: str) -> None
                     # Nothing else says so. The answer stops mid-sentence and reads exactly like
                     # one the model finished.
                     print(f"{RED}[incomplete: {reason}]{RESET}")
-                print(f"{DIM}[{usage.input_tokens}in/{usage.output_tokens}out tokens]{RESET}")
+                cache = ""
+                if usage.cache_read_tokens or usage.cache_write_tokens:
+                    cache = f", {usage.cache_read_tokens} cached, {usage.cache_write_tokens} written"
+                print(f"{DIM}[{usage.input_tokens}in/{usage.output_tokens}out tokens{cache}]{RESET}")
 
 
 _media_counter = 0
@@ -1061,7 +1065,7 @@ async def main() -> None:
                     prompt_task = None
                 return
 
-            commands_list = ", ".join(["/help", *commands, "/quit"])
+            commands_list = ", ".join(["/help", *commands, "/usage", "/quit"])
             if entry.auth is not None:
                 commands_list += ", /account [ID], /login, /logout"
             label = getattr(state.transport, "name", entry.display_name)
@@ -1093,6 +1097,9 @@ async def main() -> None:
                         print(entry.format_error(error), file=sys.stderr)
                     finally:
                         prompt_task = None
+                    continue
+                if lowered == "/usage":
+                    print(format_usage(await ctx.get_usage_by_model(), await ctx.get_context_usage()))
                     continue
                 if lowered == "/help":
                     tool_list = (

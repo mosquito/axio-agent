@@ -16,8 +16,6 @@ Connect any MCP server to your axio agent. Tools exposed by MCP servers are disc
 - **Lifecycle management** - handles server startup, shutdown, and reconnection
 - **TUI integration** - ships a settings screen for managing MCP server configuration from within `axio-tui`
 
-This release uses the tested `aiohttp-tiny-mcp` 0.3 API.
-
 ## Installation
 
 ```bash
@@ -96,7 +94,9 @@ process can take up to five additional seconds before it is killed.
 
 The client is [aiohttp-tiny-mcp](https://github.com/mosquito/aiohttp-tiny-mcp), which speaks `2024-11-05`, `2025-03-26`, `2025-06-18`, `2025-11-25` and `2026-07-28`.
 
-The handshake starts on `2025-06-18`, because every current server answers it. A server that answers with another revision selects it, and a server that refuses and names what it supports gets a second handshake on the newest revision both sides speak. Set `protocol_version` on the server config to pin one revision; a pinned revision is never replaced.
+The client tries `server/discover` first. For older servers, it uses
+`initialize` to select a common revision. Set `protocol_version` to require
+one revision. The connection fails if the server refuses that revision.
 
 ## Tool naming
 
@@ -193,7 +193,7 @@ in use. A failed server does not remove tools from healthy servers.
 ## OAuth authorization
 
 HTTP entries can use `"oauth": {}` instead of an `Authorization` header. The
-`aiohttp-tiny-mcp~=0.5.8` client handles discovery, PKCE, registration, and refresh.
+`aiohttp-tiny-mcp~=0.11.0` client handles discovery, PKCE, registration, and refresh.
 Axio stores its credentials through the core credential store in
 `$XDG_CONFIG_HOME/axio/mcp.auth` (default `~/.config/axio/mcp.auth`). Token operations
 are coordinated across sessions and processes. Startup never opens a browser;

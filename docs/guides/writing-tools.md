@@ -156,6 +156,96 @@ agent = Agent(
 )
 ```
 
+## Saying what a tool does
+
+A tool carries four flags, and a caller reads them to decide whether to run the call without
+asking. They are the four hints of an MCP tool, with the defaults of that protocol:
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `destructive` | `True` | The call can destroy or overwrite something, or spend a resource. |
+| `open_world` | `True` | The call reaches entities outside this machine, such as a network service. |
+| `read_only` | `False` | The call changes nothing outside the process. Setting it clears `destructive`. |
+| `idempotent` | `False` | The same call with the same arguments can be repeated safely. |
+
+An undeclared tool counts as destructive and open, so a caller that approves calls on its own
+stops at anything whose author said nothing.
+
+`destructive` is not the opposite of `read_only`. A call that is not a read can still only add
+something, such as a line appended to a log, and a caller may treat that differently from a
+call that overwrites a file.
+
+Declare a reading tool where you build it:
+
+<!-- name: test_tool_safety -->
+```python
+from axio import ReadOnlyTool, Tool
+
+
+async def count_lines(text: str) -> int:
+    """Count the lines of a text."""
+    return len(text.splitlines())
+
+
+async def truncate(path: str) -> str:
+    """Empty a file."""
+    return f"emptied {path}"
+
+
+counter = Tool(name="count_lines", handler=count_lines, read_only=True, idempotent=True)
+emptier = Tool(name="truncate", handler=truncate)
+
+assert counter.read_only and not counter.destructive
+assert emptier.destructive
+```
+
+`ReadOnlyTool` says the same in one word:
+
+<!-- name: test_tool_safety -->
+```python
+same = ReadOnlyTool(name="count_lines", handler=count_lines)
+
+assert (same.read_only, same.destructive, same.idempotent) == (True, False, True)
+```
+
+A destructive tool needs no class of its own: that is the default of every tool.
+
+A local file tool also closes the world, because it reaches nothing outside this machine:
+
+<!-- name: test_tool_safety -->
+```python
+local = ReadOnlyTool(name="count_lines", handler=count_lines, open_world=False)
+
+assert not local.open_world
+```
+
+An entry point may carry a declared tool instead of a bare handler, which is how a reading
+tool keeps its flags on that path:
+
+```toml
+[project.entry-points."axio.tools"]
+count_lines = "mypkg.tools:count_lines_tool"
+```
+
+```python
+count_lines_tool = ReadOnlyTool(name="count_lines", handler=count_lines)
+```
+
+The entry-point name keys the catalogue, so it must match the name of the tool.
+
+A caller that knows the surroundings restates the flags with `dataclasses.replace`: a
+read-only filesystem makes a listing repeatable, and the author of the listing cannot know
+that.
+
+<!-- name: test_tool_safety -->
+```python
+from dataclasses import replace
+
+on_frozen_fs = replace(counter, idempotent=True)
+
+assert on_frozen_fs.idempotent
+```
+
 ## Adding guards
 
 Attach guards to control when the tool can run:

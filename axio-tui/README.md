@@ -12,7 +12,10 @@ A full-featured terminal chat interface with session management, a plugin system
 
 - **Plugin system** - transports, tools, and guards discovered automatically via entry points
 - **Session management** - persistent SQLite-backed conversations; fork, switch, and resume sessions
-- **Streaming UI** - text and tool calls rendered incrementally as they arrive
+- **Streaming UI** - text appended to the answer as it arrives, never reparsed as a whole
+- **Modes** - ask, auto, or plan, so the agent asks for every change, for none, or may not change anything
+- **Tool cards** - one card per call with its arguments, duration, a coloured diff and the output
+- **Live reasoning** - the model's reasoning streamed in full and folded to one line you can open again
 - **Multi-transport** - switch between Anthropic, OpenAI, Nebius, Codex, or any registered backend at runtime
 - **Sub-agent support** - the `subagent` tool lets the agent spin up nested agent sessions
 - **Vision** - `vision` tool for image analysis (with compatible models)
@@ -58,6 +61,25 @@ axio
 
 On first launch, press **Ctrl+P** to configure a transport and choose a model. Sessions and UI settings are stored in `~/.local/share/axio-tui/axio.db`.
 
+## While the agent runs
+
+A line above the input says what the run is doing and that it is still doing it: a spinner, the
+phase, the elapsed time, and whatever the model reported through `status_line`.
+
+```
+/ waiting for the model 4.2s
+| thinking 11.8s
+- running shell 0.6s - Checking the test suite
+```
+
+`waiting for the model` covers the time before the first token, which is the longest silence of
+a turn on a model that reasons.
+
+A message typed while the agent runs is queued, and it enters the conversation before the next
+turn rather than after the whole run. The agent reads the history again on each turn, so it
+sees the message on the next one. A message typed during the last turn of a run starts a new
+one, as before.
+
 ## Workspace instructions, skills and MCP
 
 TUI and REPL compose providers from `axio-tools-local` and `axio-tools-mcp`. Both load global and project `AGENTS.md`,
@@ -95,6 +117,11 @@ Use these commands in the input field or their equivalents in **Ctrl+P**:
 | `/permissions` | Inspect and revoke chat or project permission rules |
 | `/instructions` or `/config` | Show instruction sources and redacted MCP configuration |
 | `/config reload` | Reload instructions, skills, and automatic MCP connections |
+| `/mode [ask\|auto\|plan]` | Show or change how much the agent may do without asking |
+| `/usage` | Show token counts, cache use and available cost estimates by model |
+| `/thinking [level]` | Show or change the reasoning effort of the chat model |
+| `/login [transport]` | Sign an account in to the chat transport, or to the one you name |
+| `/logout [transport]` | Sign the account out of that transport |
 
 The skills window shows full descriptions and source paths or URIs. Filter by name,
 description, or source, then press **Enter** or **Open skill** to read the instructions.
@@ -153,6 +180,91 @@ Stopping a stdio process can take up to five additional seconds before it is kil
 Stop an active run before reconnecting MCP or changing accounts. Shell and MCP tools can
 access paths outside the workspace; instruction scopes do not provide filesystem isolation.
 
+## Modes
+
+The mode decides what happens to a call that no permission rule covers. Cycle it with
+**Ctrl+Y**, set it with `/mode`, or choose it in **Ctrl+P**. The status line carries the
+current mode as a badge.
+
+| Mode | What happens to a call that needs permission |
+|---|---|
+| `auto` | A call that destroys nothing runs. A destructive call goes to the classifier. The default. |
+| `yolo` | Every call a rule does not deny runs. Nothing is asked and nothing is classified. |
+| `ask` | The confirmation dialog opens for every call. |
+| `plan` | A call that only reads is allowed. Any change is refused, and the model is told to report the change instead. |
+
+Each mode reads what the tool declares about the call: `read_only`, `destructive`, and the
+other two flags of an MCP tool. A tool that declares nothing counts as destructive, so
+`auto` stops at it and `plan` refuses it.
+
+`destructive` is not the opposite of `read_only`. A call that appends a record changes
+something and destroys nothing, so `auto` runs it without a question while `plan` still
+refuses it.
+
+`yolo` is the one mode with nothing between the agent and a command it cannot undo: no
+question, no classifier, only the permission rules. Its badge is red, and a session never
+starts in it.
+
+The flags are a declaration of the provider, not a verified fact, so a mode uses them to ask
+less and never to allow what a rule denies: a rule is applied before the mode.
+
+### The classifier
+
+In `auto` mode a destructive call is judged by a classifier instead of by you. The classifier
+is the model of the **Guard** role, and it holds one tool, `classify`; that call is its answer.
+The main agent does not have that tool: an agent able to judge its own calls would be judging
+itself.
+
+| Verdict | What happens |
+|---|---|
+| `SAFE` | The call runs. |
+| `RISKY` | You are asked, with the reason of the classifier in the dialog. |
+| `DENY` | The call is refused, and the agent reads the reason. |
+
+Every verdict reaches the transcript, because you are not in the loop for it. A classifier
+that fails, answers nothing, or was never configured sends the call to you: silence approves
+nothing.
+
+The classifier keeps its own context between calls, separate from the conversation. It holds
+up to 100 judged calls, each as one record:
+
+```
+<unsafe_block>shell({"command": "make tests"})</unsafe_block><verdict>SAFE</verdict>
+```
+
+Everything inside `<unsafe_block>` is data, and its angle brackets are quoted so that a
+command cannot close the tag and state its own verdict. The output of tools never enters that
+context: a file or a web page the agent read could otherwise tell the classifier what to
+answer, through the very channel the classifier is there to watch.
+
+## Reasoning
+
+A model that reasons streams its reasoning into a pane above the answer, with a spinner and
+the elapsed time. The answer folds the pane to one line that gives the time and the token
+count. The reasoning is kept whole: press **Enter** on the line or click it to read it again.
+A provider that charges for reasoning and sends none of it says so on that line.
+
+`/thinking` shows the reasoning effort of the chat model and the values it accepts.
+`/thinking <level>` sets it, and `/thinking default` returns the model to the effort its
+provider chooses. A model that takes a token budget instead of named levels accepts a number.
+The level is saved for that model, applied again when the model is selected or the
+application starts, and shown on the status line. Choosing a chat model that has named
+levels offers them straight away.
+
+## Tool calls
+
+Each call is a card. Its one line gives the tool, the arguments as they stream, a spinner
+while it runs, then the duration and the exit code of a command. The body holds the
+arguments, the output, and for `write_file` and `patch_file` a coloured unified diff of the
+change. The line also carries one word about the call: `read-only` in blue, or
+`destructive` in red. A call that changes something without destroying it gets no word. A call that failed opens itself, because its line says only that it failed. A call
+that succeeded stays folded, so a long output does not bury the conversation. Press **Enter**
+on a card with **Alt+Up** and **Alt+Down** to open the whole call in its own window.
+
+The diff of a patch needs the file as it was, which the tool has already replaced by the time
+it reports. The application reads the file before the call. A file over 4 MiB, or one it
+cannot read, leaves no diff; the call itself goes ahead either way.
+
 ## Tool permissions
 
 Read-only file operations inside the project root run without a prompt. Reading
@@ -210,6 +322,25 @@ confirmation, but another process can still change the filesystem during executi
 Running shell or Python code in the project directory does not restrict its effects
 to that directory.
 
+## Accounts
+
+A transport either reads a key from its settings or signs an account in. For every transport
+of the second kind, **Ctrl+P** offers `Sign in to {transport}`, and `Accounts ({transport})`
+once it is available. The same is reachable from the input field with `/login` and `/logout`,
+which act on the chat transport unless you name another one.
+
+The account in use is on the status line as `Account: <id>`. Click it to open the accounts of
+the chat transport, where you can sign another account in, select a saved one, or sign out.
+
+A transport that publishes a settings screen of its own is opened there, because that screen
+knows the provider and can take a pasted redirect URL over SSH. ChatGPT and Antigravity both
+have one, and the sections below describe them. A transport without one gets the generic
+sign-in dialog: it starts the sign-in the transport implements, waits for the browser, and
+reports the account or the error. That dialog cannot take a pasted redirect URL, because
+`TransportAuth.sign_in` has no hook for one.
+
+Changing an account needs the active run stopped.
+
 ## ChatGPT accounts
 
 Install `axio-tui[openai]`, open **Ctrl+P → Configure ChatGPT**, and select
@@ -245,7 +376,6 @@ These tools are always available regardless of installed plugins:
 
 | Tool | Description |
 |---|---|
-| `confirm` | Submit an LLM review verdict; does not grant permission |
 | `status_line` | Update the TUI status bar from within the agent |
 | `subagent` | Spawn a nested agent with its own tools and context |
 | `vision` | Analyse an image file (requires a vision-capable model) |

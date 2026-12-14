@@ -39,7 +39,7 @@ from axio_responses import Responses, ResponsesAPIError, convert_messages, conve
 from axio_sse import Payload, Wire, payloads
 
 from .audio import AudioAPI, OpenAISTTTransport, OpenAITTSTransport
-from .chatgpt import ChatGPTTransport
+from .chatgpt import ChatGPTTransport, enable_persistent_reasoning
 from .chatgpt_images import ChatGPTImageTransport
 from .chatgpt_models import CHATGPT_IMAGE_MODELS, ChatGPTImageModel
 from .chatgpt_tools import ChatGPTImageTools
@@ -87,8 +87,20 @@ OPENAI_MODELS: ModelRegistry = ModelRegistry(
             context_window=1_050_000,
             max_output_tokens=128_000,
             capabilities=_VRT,
-            input_cost=0.10,
-            output_cost=0.50,
+            input_cost=0.1,
+            output_cost=0.5,
+            cache_read_cost=0.01,
+            cache_write_cost=0.125,
+        ),
+        ModelSpec(
+            id="gpt-6.3-astra",
+            context_window=1_050_000,
+            max_output_tokens=128_000,
+            capabilities=_VRT | {Capability.audio, Capability.video},
+            input_cost=8.0,
+            output_cost=40.0,
+            cache_read_cost=0.4,
+            cache_write_cost=10.0,
         ),
         # GPT-5.6 family (9 July 2026). The tiers differ only in price, except
         # gpt-5.6-cyber, which has a smaller window.
@@ -97,16 +109,20 @@ OPENAI_MODELS: ModelRegistry = ModelRegistry(
             context_window=1_050_000,
             max_output_tokens=128_000,
             capabilities=_VRT,
-            input_cost=4.0,
-            output_cost=20.0,
+            input_cost=5.0,
+            output_cost=30.0,
+            cache_read_cost=0.5,
+            cache_write_cost=6.25,
         ),
         ModelSpec(
             id="gpt-5.6-sol",
             context_window=1_050_000,
             max_output_tokens=128_000,
             capabilities=_VRT,
-            input_cost=4.0,
-            output_cost=20.0,
+            input_cost=5.0,
+            output_cost=30.0,
+            cache_read_cost=0.5,
+            cache_write_cost=6.25,
         ),
         ModelSpec(
             id="gpt-5.6-terra",
@@ -115,22 +131,25 @@ OPENAI_MODELS: ModelRegistry = ModelRegistry(
             capabilities=_VRT,
             input_cost=2.0,
             output_cost=12.0,
+            cache_read_cost=0.2,
         ),
         ModelSpec(
             id="gpt-5.6-luna",
             context_window=1_050_000,
             max_output_tokens=128_000,
             capabilities=_VRT,
-            input_cost=0.20,
-            output_cost=1.20,
+            input_cost=0.2,
+            output_cost=1.2,
+            cache_read_cost=0.02,
         ),
         ModelSpec(
             id="gpt-5.6-cyber",
             context_window=400_000,
             max_output_tokens=128_000,
             capabilities=_VRT,
-            input_cost=12.50,
+            input_cost=12.5,
             output_cost=75.0,
+            cache_read_cost=1.25,
         ),
         # GPT-5.4 family (March 2026)
         ModelSpec(
@@ -138,24 +157,27 @@ OPENAI_MODELS: ModelRegistry = ModelRegistry(
             context_window=1_050_000,
             max_output_tokens=128_000,
             capabilities=_VRT,
-            input_cost=10.0,
-            output_cost=40.0,
+            input_cost=2.5,
+            output_cost=15.0,
+            cache_read_cost=0.25,
         ),
         ModelSpec(
             id="gpt-5.4-mini",
             context_window=400_000,
             max_output_tokens=128_000,
             capabilities=_VRT,
-            input_cost=1.5,
-            output_cost=6.0,
+            input_cost=0.75,
+            output_cost=4.5,
+            cache_read_cost=0.075,
         ),
         ModelSpec(
             id="gpt-5.4-nano",
             context_window=400_000,
             max_output_tokens=128_000,
             capabilities=_RT,
-            input_cost=0.30,
-            output_cost=1.20,
+            input_cost=0.2,
+            output_cost=1.25,
+            cache_read_cost=0.02,
         ),
         # GPT-5.x family
         ModelSpec(
@@ -163,32 +185,36 @@ OPENAI_MODELS: ModelRegistry = ModelRegistry(
             context_window=400_000,
             max_output_tokens=128_000,
             capabilities=_VRT,
-            input_cost=5.0,
-            output_cost=20.0,
+            input_cost=1.25,
+            output_cost=10.0,
+            cache_read_cost=0.125,
         ),
         ModelSpec(
             id="gpt-5",
             context_window=400_000,
             max_output_tokens=128_000,
             capabilities=_VRT,
-            input_cost=5.0,
-            output_cost=20.0,
+            input_cost=1.25,
+            output_cost=10.0,
+            cache_read_cost=0.125,
         ),
         ModelSpec(
             id="gpt-5-mini",
             context_window=400_000,
             max_output_tokens=128_000,
             capabilities=_VRT,
-            input_cost=1.25,
-            output_cost=5.0,
+            input_cost=0.25,
+            output_cost=2.0,
+            cache_read_cost=0.025,
         ),
         ModelSpec(
             id="gpt-5-nano",
             context_window=400_000,
             max_output_tokens=128_000,
             capabilities=_RT,
-            input_cost=0.25,
-            output_cost=1.0,
+            input_cost=0.05,
+            output_cost=0.4,
+            cache_read_cost=0.005,
         ),
         # o-series reasoning models
         ModelSpec(
@@ -196,24 +222,27 @@ OPENAI_MODELS: ModelRegistry = ModelRegistry(
             context_window=200_000,
             max_output_tokens=100_000,
             capabilities=_RT,
-            input_cost=10.0,
-            output_cost=40.0,
+            input_cost=2.0,
+            output_cost=8.0,
+            cache_read_cost=0.5,
         ),
         ModelSpec(
             id="o3-mini",
             context_window=200_000,
             max_output_tokens=100_000,
             capabilities=_RT,
-            input_cost=1.10,
-            output_cost=4.40,
+            input_cost=1.1,
+            output_cost=4.4,
+            cache_read_cost=0.55,
         ),
         ModelSpec(
             id="o4-mini",
             context_window=200_000,
             max_output_tokens=100_000,
             capabilities=_RT,
-            input_cost=1.10,
-            output_cost=4.40,
+            input_cost=1.1,
+            output_cost=4.4,
+            cache_read_cost=0.275,
         ),
         # GPT-4.1 family
         ModelSpec(
@@ -223,22 +252,25 @@ OPENAI_MODELS: ModelRegistry = ModelRegistry(
             capabilities=_VT,
             input_cost=2.0,
             output_cost=8.0,
+            cache_read_cost=0.5,
         ),
         ModelSpec(
             id="gpt-4.1-mini",
             context_window=1_047_576,
             max_output_tokens=32_768,
             capabilities=_VT,
-            input_cost=0.40,
-            output_cost=1.60,
+            input_cost=0.4,
+            output_cost=1.6,
+            cache_read_cost=0.1,
         ),
         ModelSpec(
             id="gpt-4.1-nano",
             context_window=1_047_576,
             max_output_tokens=32_768,
             capabilities=_TT,
-            input_cost=0.10,
-            output_cost=0.40,
+            input_cost=0.1,
+            output_cost=0.4,
+            cache_read_cost=0.025,
         ),
         # GPT-4o family
         ModelSpec(
@@ -246,8 +278,9 @@ OPENAI_MODELS: ModelRegistry = ModelRegistry(
             context_window=128_000,
             max_output_tokens=16_384,
             capabilities=_VT,
-            input_cost=2.50,
+            input_cost=2.5,
             output_cost=10.0,
+            cache_read_cost=1.25,
         ),
         ModelSpec(
             id="gpt-4o-mini",
@@ -255,7 +288,8 @@ OPENAI_MODELS: ModelRegistry = ModelRegistry(
             max_output_tokens=16_384,
             capabilities=_VT,
             input_cost=0.15,
-            output_cost=0.60,
+            output_cost=0.6,
+            cache_read_cost=0.075,
         ),
     }
 )
@@ -682,7 +716,10 @@ class OpenAITransport(CompletionTransport, EmbeddingTransport):
         tools and reasoning together, which is the reason to prefer it. /v1/chat/completions
         refuses that pair outright for a model that reasons.
         """
-        instructions, items = convert_messages(messages, system)
+        caps = self.model.capabilities
+        instructions, items = convert_messages(
+            messages, system, audio=Capability.audio in caps, video=Capability.video in caps
+        )
         payload: dict[str, Any] = {
             "model": self.model.id,
             "input": items,
@@ -704,7 +741,17 @@ class OpenAITransport(CompletionTransport, EmbeddingTransport):
             payload["tools"] = convert_tools(tools)
             payload["tool_choice"] = "auto"
             payload["parallel_tool_calls"] = True
+        if Capability.video in caps and any(
+            part.get("type") == "input_video_reference"
+            for item in items
+            if item.get("role") == "user"
+            for part in item["content"]
+        ):
+            payload.setdefault("tools", []).append({"type": "video_read", "execution": "server"})
         self._apply_extra(payload)
+        reasoning = payload.get("reasoning")
+        if isinstance(reasoning, dict) and reasoning.get("effort") == "persistent":
+            enable_persistent_reasoning(payload)
         return payload
 
     async def _parse_sse(self, resp: aiohttp.ClientResponse) -> AsyncIterator[StreamEvent]:
@@ -946,17 +993,7 @@ class OpenAITransport(CompletionTransport, EmbeddingTransport):
             "model": self.model.id,
             "max_retries": self.max_retries,
             "retry_base_delay": self.retry_base_delay,
-            "models": [
-                {
-                    "id": m.id,
-                    "context_window": m.context_window,
-                    "max_output_tokens": m.max_output_tokens,
-                    "capabilities": sorted(c.value for c in m.capabilities),
-                    "input_cost": m.input_cost,
-                    "output_cost": m.output_cost,
-                }
-                for m in self.models.values()
-            ],
+            "models": [m.to_dict() for m in self.models.values()],
         }
         if self.extra_params:
             result["extra_params"] = dict(self.extra_params)
@@ -964,21 +1001,7 @@ class OpenAITransport(CompletionTransport, EmbeddingTransport):
 
     @classmethod
     def from_dict(cls, data: dict[str, Any], *, session: aiohttp.ClientSession | None = None) -> Self:
-        models = ModelRegistry(
-            [
-                ModelSpec(
-                    id=str(m["id"]),
-                    context_window=int(m.get("context_window", 128_000)),
-                    max_output_tokens=int(m.get("max_output_tokens", 8_000)),
-                    capabilities=frozenset(
-                        Capability(c) for c in m.get("capabilities", []) if c in Capability.__members__
-                    ),
-                    input_cost=float(m.get("input_cost", 0.0)),
-                    output_cost=float(m.get("output_cost", 0.0)),
-                )
-                for m in data.get("models", [])
-            ]
-        )
+        models = ModelRegistry(ModelSpec.from_dict(m, window=128_000, output=8_000) for m in data.get("models", []))
         # Passed only when the config saved one, so an omitted key takes the default of the class
         # being built: /v1/responses for OpenAI, chat completions for the compatible servers whose
         # subclasses say so. Reading it off `cls` would not work: with slots it is a descriptor.

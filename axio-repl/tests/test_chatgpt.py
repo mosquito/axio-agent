@@ -249,7 +249,7 @@ async def test_account_survives_model_change_and_closes_on_exit(
             closed.append(True)
 
     model_id = "unverified-model" if ending == "unknown_model" else "gpt-6.1-sol"
-    inputs = iter([f"/model {model_id}", "/thinking low", "/help", "hello", "/quit"])
+    inputs = iter([f"/model {model_id}", "/thinking low", "/help", "/usage", "hello", "/quit"])
     monkeypatch.setattr(accounts, "open_chatgpt", open_account)
     monkeypatch.setattr(repl, "_read_input", lambda: next(inputs))
 
@@ -285,6 +285,7 @@ async def test_account_survives_model_change_and_closes_on_exit(
         assert "Available models:\n  gpt-6-luna\n  gpt-6.1-sol\n  unverified-model" in captured.err
         assert "REPL ready" not in captured.out
     else:
+        assert "Session usage" in captured.out
         assert "shell" in captured.out
     with pytest.raises(RuntimeError, match="closed"):
         await opened[0].account.access_token()

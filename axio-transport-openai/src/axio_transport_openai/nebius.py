@@ -98,6 +98,6 @@ class NebiusTransport(ThinkingMixin, OpenAITransport):
             context_window=int(entry.get("context_length", 128_000)),
             max_output_tokens=int(entry.get("max_output_tokens", 25_000)),
             capabilities=frozenset(caps),
-            input_cost=float(pricing.get("prompt", 0)) * 1_000_000,
-            output_cost=float(pricing.get("completion", 0)) * 1_000_000,
+            input_cost=float(pricing["prompt"]) * 1_000_000 if pricing.get("prompt") is not None else None,
+            output_cost=float(pricing["completion"]) * 1_000_000 if pricing.get("completion") is not None else None,
         )

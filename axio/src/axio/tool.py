@@ -143,6 +143,23 @@ class Tool[T]:
     guards: tuple[PermissionGuard, ...] = ()
     concurrency: int | None = None
 
+    #: Set it for a call that changes nothing outside the process and has no other effect.
+    #: It then clears `destructive`, because one call cannot be both.
+    read_only: bool = False
+
+    #: The call can destroy or overwrite something, or spend a resource. True until the author
+    #: of the tool declares otherwise, so an undeclared tool counts as the dangerous kind and
+    #: a caller that approves calls on its own stops at it.
+    destructive: bool = True
+
+    #: Set it when the same call with the same arguments can be repeated safely.
+    idempotent: bool = False
+
+    #: The call reaches entities outside this machine, such as a network service. True until
+    #: the author declares otherwise. The four flags above are the four hints of an MCP tool,
+    #: with the defaults of that protocol.
+    open_world: bool = True
+
     context: T = field(default=MappingProxyType({}), compare=False)  # type: ignore[assignment]
     schema: MappingProxyType[str, Any] = field(default=MappingProxyType({}), repr=False, compare=False)
     access: AccessDescriptor | None = field(default=None, kw_only=True, repr=False, compare=False)
@@ -157,6 +174,10 @@ class Tool[T]:
     def __post_init__(self) -> None:
         if self.access is None:
             object.__setattr__(self, "access", getattr(self.handler, "__axio_access__", None))
+        if self.read_only:
+            # `destructive` is true by default, so the author who set `read_only` clears it
+            # here. One call cannot be both.
+            object.__setattr__(self, "destructive", False)
         if not inspect.iscoroutinefunction(self.handler):
             raise TypeError(
                 f"Tool {self.name!r} handler {self.handler!r} must be an async function (coroutinefunction)."
@@ -334,3 +355,16 @@ class Tool[T]:
                 raise HandlerError(str(exc)) from exc
             finally:
                 CONTEXT.reset(token)
+
+
+@dataclass(frozen=True, slots=True)
+class ReadOnlyTool[T](Tool[T]):
+    """Declare a tool that changes nothing outside the process and can be repeated.
+
+    The same as `Tool(read_only=True, idempotent=True)`, named for what it means. A
+    destructive tool needs no class of its own: that is the default of every tool.
+    """
+
+    read_only: bool = True
+    destructive: bool = False
+    idempotent: bool = True

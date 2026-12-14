@@ -115,6 +115,11 @@ def api_entry(slug: str) -> dict[str, Any]:
         "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}],
         "context_window": 500_000,
         "max_context_window": 872_000,
+        "effective_context_window_percent": 90,
+        "auto_compact_token_limit": 320_000,
+        "default_reasoning_level": "low",
+        "service_tiers": [{"id": "priority"}],
+        "truncation_policy": {"mode": "tokens", "limit": 10000},
     }
 
 
@@ -337,6 +342,10 @@ async def test_two_turn_agent_replays_tools_reasoning_and_history(transport: Cha
     agent = Agent(system="system", transport=transport, tools=[tool()])
     assert await agent.run("first", context) == "finished"
     assert await agent.run("second", context) == "follow-up"
+    state = await context.get_context_usage()
+    assert state.used_tokens == 25
+    assert (state.model, state.response_id) == ("served-model", "resp-test")
+    assert (await context.get_usage_by_model())[transport.name, state.model].estimated_cost is None
     assert len(server.payloads) == 3 and len(server.model_requests) == 1
     first, second, third = server.payloads
     assert first["input"][0] == second["input"][0] == third["input"][0]
@@ -362,7 +371,16 @@ async def test_current_model_catalog_preserves_agent_tool_declarations(
     model = transport.model
     assert model is not None
     assert model.context_window == (500_000 if with_metadata else ModelSpec(model_id).context_window)
+    if with_metadata:
+        assert model.usable_context_window == 450_000
+        assert model.compact_at == 320_000
+        assert model.supported_reasoning_levels == ("low", "high")
+        assert model.default_reasoning_level == "low"
+        assert model.service_tiers == ("priority",)
+        assert model.truncation_policy and model.truncation_policy.limit == 10000
+        assert ModelSpec.from_dict(model.to_dict()).truncation_policy == model.truncation_policy
     assert model.max_output_tokens == ModelSpec(model_id).max_output_tokens
+    assert model.input_cost is not None and model.output_cost is not None
     assert math.isnan(model.input_cost) and math.isnan(model.output_cost)
     agent = Agent(system="Use the provided tool.", transport=transport, tools=[tool()])
     assert await agent.run("echo result", MemoryContextStore()) == "finished"
@@ -678,3 +696,86 @@ def test_application_contract_preserves_explicit_account_selection() -> None:
     entry = TransportEntry.from_target("chatgpt", ChatGPTTransport)
     assert entry.auth is not None and not entry.auto_select
     assert not entry.supports_temperature and not entry.supports_max_tokens and not entry.supports_debug
+
+
+def test_history_of_another_provider_is_carried_over() -> None:
+    """A conversation started on another model stays usable after a switch.
+
+    Items of another provider belong to the conversation that account had with it. They are
+    dropped while the request is built rather than replayed, so the rest of the history,
+    including the text and the tool calls, still reaches this one.
+    """
+    history = [
+        Message(role="user", content=[TextBlock(text="what did we decide")]),
+        Message(
+            role="assistant",
+            content=[
+                ProviderBlock("google", "part", {"thoughtSignature": "opaque"}),
+                TextBlock(text="we decided to ship"),
+                ToolUseBlock("c", "echo", {"text": "x"}),
+            ],
+        ),
+        Message(role="user", content=[ToolResultBlock("c", "done")]),
+    ]
+
+    payload = build_chatgpt_payload(history, [], "", MODEL)
+
+    items = payload["input"]
+    assert any(item.get("type") == "function_call" for item in items)
+    assert "we decided to ship" in str(items)
+    # The opaque item of the other provider is not replayed to this one.
+    assert "thoughtSignature" not in str(items)
+
+
+def test_an_unknown_item_of_this_provider_is_still_rejected() -> None:
+    # Hosted tool output of this provider must not bypass the current tool selection.
+    history = [
+        Message(
+            role="assistant",
+            content=[ProviderBlock("openai", "image_generation_call", {"type": "image_generation_call"})],
+        )
+    ]
+
+    with pytest.raises(ValueError, match="does not support"):
+        build_chatgpt_payload(history, [], "", MODEL)
+
+
+async def test_astra_catalog_and_payload(transport: ChatGPTTransport, server: Server) -> None:
+    slug = "gpt-6.3-astra"
+    server.catalogs["token-a"] = [
+        api_entry(slug)
+        | {
+            "context_window": 272_000,
+            "input_modalities": ["text", "image", "audio"],
+            "supported_reasoning_levels": [{"effort": level} for level in ("high", "max", "ultra", "persistent")],
+            "multi_agent_reasoning_effort": "high",
+        }
+    ]
+    await transport.fetch_models()
+    selected = transport.with_model(slug, extended_context=True)
+    assert selected.model is not None and selected.model.context_window == 872_000
+    assert transport.model is not None and transport.model.context_window == 272_000
+    selected.reasoning_effort = "ultra"
+    assert selected.build_payload([], [], "")["reasoning"]["effort"] == "high"
+    selected.reasoning_effort = "persistent"
+    audio = AudioBlock("audio/mp3", b"abc")
+    history = [
+        Message("user", [audio]),
+        Message("assistant", [ProviderBlock("openai", "reasoning_deadline", {"type": "reasoning_deadline"})]),
+        Message("user", [ToolResultBlock("call", [audio])]),
+    ]
+    assert Capability.audio not in selected.model.capabilities
+    with pytest.raises(ValueError, match="AudioBlock"):
+        selected.build_payload(history, [tool()], "")
+    model = parse_models({"models": server.catalogs["token-a"]}, {}, native=True)[0]
+    audio_payload = build_chatgpt_payload(history, [], "", model, native=True)
+    part = {"type": "input_audio", "audio_url": "data:audio/mpeg;base64,YWJj"}
+    assert audio_payload["input"][0]["content"] == audio_payload["input"][2]["output"] == [part]
+    payload = selected.build_payload(history[1:2], [tool()], "")
+    assert payload["input"][0]["type"] == "additional_tools"
+    assert payload["input"][1]["type"] == "reasoning_deadline"
+    assert payload["reasoning"] == {"summary": "auto", "experimental": {"persistent": {"deadline": "24h"}}}
+    assert payload["tools"] == [{"type": "clock"}]
+    native = build_chatgpt_payload([], [], "", selected.model, reasoning_effort="persistent", native=True)
+    assert native["reasoning"]["effort"] == "disabled"
+    assert "tools" not in native

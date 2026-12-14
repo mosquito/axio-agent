@@ -7,8 +7,10 @@ import os
 import re
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 from axio.field import StrictStr
+from axio.tool import ReadOnlyTool
 from axio.tool_access import Access, tool_access
 
 
@@ -73,3 +75,7 @@ def candidate_files(base: Path) -> list[Path]:
     """Enumerate the files search_files can read, without reading their contents."""
     skip = {".git", ".venv", "__pycache__", "node_modules"}
     return [base] if base.is_file() else list(_iter_files(base, skip))
+
+
+#: Published in the `axio.tools` entry points, where a bare handler would count as destructive.
+search_files_tool: ReadOnlyTool[Any] = ReadOnlyTool(name="search_files", handler=search_files, open_world=False)

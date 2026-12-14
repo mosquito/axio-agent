@@ -22,7 +22,9 @@ class TUIToolProvider:
                 tool_from_handler(name, handler)
                 for name, handler in (
                     ("status_line", tools.status_line),
-                    ("confirm", tools.confirm),
+                    # `classify` is missing on purpose: it belongs to the classifier of the
+                    # permission policy. An agent that could judge its own calls would be
+                    # judging itself.
                     ("subagent", tools.subagent),
                     ("vision", tools.vision_analyze),
                 )

@@ -44,7 +44,7 @@ from .permission import ConcurrentGuard, PermissionGuard
 from .realtime import RealtimeAgent
 from .selector import ToolSelector
 from .stream import AgentStream
-from .tool import CONTEXT, Tool
+from .tool import CONTEXT, ReadOnlyTool, Tool
 from .transport import (
     CompletionTransport,
     RealtimePlaybackControl,
@@ -54,6 +54,7 @@ from .transport import (
     RealtimeTransport,
 )
 from .types import INCOMPLETE, StopReason, Usage
+from .usage import ContextUsage
 
 __all__ = [
     "Agent",
@@ -67,6 +68,7 @@ __all__ = [
     "CompletionTransport",
     "ConcurrentGuard",
     "ContextStore",
+    "ContextUsage",
     "Error",
     "Field",
     "FieldInfo",
@@ -102,6 +104,7 @@ __all__ = [
     "TextDelta",
     "TextSignature",
     "Tool",
+    "ReadOnlyTool",
     "ToolFieldDelta",
     "ToolFieldEnd",
     "ToolFieldStart",

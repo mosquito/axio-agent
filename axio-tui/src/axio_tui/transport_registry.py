@@ -11,7 +11,7 @@ from typing import Any
 
 import aiohttp
 from axio.models import Capability, ModelRegistry, ModelSpec
-from axio.transport import TransportEntry
+from axio.transport import TransportAuth, TransportEntry
 
 from .plugin import discover_transport_settings, discover_transports
 from .sqlite_config import ProjectConfig
@@ -136,6 +136,15 @@ class TransportRegistry:
     def get_transport(self, name: str) -> Any:
         """Return the initialised transport instance by name."""
         return self._transports[name]
+
+    def auth(self, name: str) -> TransportAuth | None:
+        """The account operations of a transport, or None when it uses a key instead."""
+        entry = self._entries.get(name)
+        return entry.auth if entry is not None else None
+
+    def auth_names(self) -> list[str]:
+        """Every discovered transport that signs an account in, in discovery order."""
+        return [name for name in self._entries if self._entries[name].auth is not None]
 
     def display_name(self, name: str) -> str:
         entry = self._entries.get(name)

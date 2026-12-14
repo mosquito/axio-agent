@@ -500,8 +500,7 @@ reasoning_tokens                        <=  output_tokens
 Providers disagree about whether their own headline number already contains the slices. They
 disagree in opposite directions. Converting into the rule is the transport's job, so that nothing
 downstream has to know which provider answered. Pass the numbers through unchanged and the error
-lands in the context-window accounting, because the agent feeds `input_tokens` and `output_tokens`
-straight into `context.add_context_tokens(...)`.
+lands in the context-window accounting, because the agent passes the full `Usage` to `context.add_usage(...)`.
 
 | Provider | What it reports | What the transport does |
 |---|---|---|
@@ -550,8 +549,8 @@ which is how `SessionEndEvent.total_usage` stays a whole.
 Where the provider publishes its own total, check it and warn on a mismatch rather than trusting
 either number silently. That check is what catches the day the provider changes the rule.
 
-These are counts, never money. A cached token and a written one bill at different multipliers, so a
-cost line multiplies the slices by its own per-model rates. A zero slice means the provider billed
+Set `cache_read_cost` and `cache_write_cost` on the model when you know those rates.
+A zero slice means the provider billed
 none of it, or reported no breakdown at all. axio cannot tell those apart.
 
 ## Stop reasons

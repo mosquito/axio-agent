@@ -123,6 +123,8 @@ def test_roundtrip_to_dict_from_dict() -> None:
                     capabilities=frozenset({Capability.text, Capability.vision, Capability.tool_use}),
                     input_cost=1.5,
                     output_cost=3.0,
+                    cache_read_cost=0.25,
+                    cache_write_cost=2.0,
                 )
             ]
         ),
@@ -141,6 +143,7 @@ def test_roundtrip_to_dict_from_dict() -> None:
     assert Capability.vision in m.capabilities
     assert m.input_cost == pytest.approx(1.5)
     assert m.output_cost == pytest.approx(3.0)
+    assert m.cache_read_cost == 0.25 and m.cache_write_cost == 2.0
 
     t3 = OpenAICompatibleTransport.from_dict(d)
     assert t3.session is None

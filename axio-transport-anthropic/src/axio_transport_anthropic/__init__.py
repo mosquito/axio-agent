@@ -78,6 +78,8 @@ ANTHROPIC_MODELS: ModelRegistry = ModelRegistry(
             capabilities=_RT,
             input_cost=5.0,
             output_cost=25.0,
+            cache_read_cost=0.5,
+            cache_write_cost=6.25,
         ),
         ModelSpec(
             id="claude-sonnet-4-6",
@@ -86,6 +88,8 @@ ANTHROPIC_MODELS: ModelRegistry = ModelRegistry(
             capabilities=_RT,
             input_cost=3.0,
             output_cost=15.0,
+            cache_read_cost=0.3,
+            cache_write_cost=3.75,
         ),
         ModelSpec(
             id="claude-haiku-4-5",
@@ -94,6 +98,8 @@ ANTHROPIC_MODELS: ModelRegistry = ModelRegistry(
             capabilities=_RT,
             input_cost=1.0,
             output_cost=5.0,
+            cache_read_cost=0.1,
+            cache_write_cost=1.25,
         ),
         ModelSpec(
             id="claude-haiku-4-5-20251001",
@@ -102,6 +108,8 @@ ANTHROPIC_MODELS: ModelRegistry = ModelRegistry(
             capabilities=_RT,
             input_cost=1.0,
             output_cost=5.0,
+            cache_read_cost=0.1,
+            cache_write_cost=1.25,
         ),
         ModelSpec(
             id="claude-opus-4-5",
@@ -110,6 +118,8 @@ ANTHROPIC_MODELS: ModelRegistry = ModelRegistry(
             capabilities=_RT,
             input_cost=5.0,
             output_cost=25.0,
+            cache_read_cost=0.5,
+            cache_write_cost=6.25,
         ),
         ModelSpec(
             id="claude-sonnet-4-5",
@@ -118,6 +128,8 @@ ANTHROPIC_MODELS: ModelRegistry = ModelRegistry(
             capabilities=_RT,
             input_cost=3.0,
             output_cost=15.0,
+            cache_read_cost=0.3,
+            cache_write_cost=3.75,
         ),
     }
 )
@@ -804,17 +816,7 @@ class AnthropicTransport(CompletionTransport):
             "model": self.model.id,
             "max_retries": self.max_retries,
             "retry_base_delay": self.retry_base_delay,
-            "models": [
-                {
-                    "id": m.id,
-                    "context_window": m.context_window,
-                    "max_output_tokens": m.max_output_tokens,
-                    "capabilities": sorted(c.value for c in m.capabilities),
-                    "input_cost": m.input_cost,
-                    "output_cost": m.output_cost,
-                }
-                for m in self.models.values()
-            ],
+            "models": [m.to_dict() for m in self.models.values()],
         }
         if self.vertexai:
             d["vertexai"] = True
@@ -829,21 +831,7 @@ class AnthropicTransport(CompletionTransport):
 
     @classmethod
     def from_dict(cls, data: dict[str, Any], *, session: aiohttp.ClientSession | None = None) -> Self:
-        models = ModelRegistry(
-            [
-                ModelSpec(
-                    id=str(m["id"]),
-                    context_window=int(m.get("context_window", 200_000)),
-                    max_output_tokens=int(m.get("max_output_tokens", 8_000)),
-                    capabilities=frozenset(
-                        Capability(c) for c in m.get("capabilities", []) if c in Capability.__members__
-                    ),
-                    input_cost=float(m.get("input_cost", 0.0)),
-                    output_cost=float(m.get("output_cost", 0.0)),
-                )
-                for m in data.get("models", [])
-            ]
-        )
+        models = ModelRegistry(ModelSpec.from_dict(m, window=200_000, output=8_000) for m in data.get("models", []))
         chosen: dict[str, Any] = {}
         if "models" in data:
             # Passed only when the config saved a registry. Handed an empty one instead, a partial

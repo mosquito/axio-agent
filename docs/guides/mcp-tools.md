@@ -179,12 +179,9 @@ The transport is [aiohttp-tiny-mcp](https://github.com/mosquito/aiohttp-tiny-mcp
 which speaks `2024-11-05`, `2025-03-26`, `2025-06-18`, `2025-11-25` and
 `2026-07-28`.
 
-The handshake starts on `2025-06-18`, because every current server answers it.
-A server that answers with another revision selects it, and a server that
-refuses and names what it supports gets a second handshake on the newest
-revision both sides speak. Set `protocol_version` to pin one revision instead;
-a pinned revision is never replaced, and a server that refuses it fails to
-connect.
+The client tries `server/discover` first. For older servers, it uses
+`initialize` to select a common revision. Set `protocol_version` to require
+one revision. The connection fails if the server refuses that revision.
 
 A server that pages its tool list is read to the end, so every page becomes
 tools.
@@ -199,6 +196,30 @@ Tools are prefixed with the server name and a double underscore:
 
 For example, a `read_file` tool from a server named `fs` becomes `fs__read_file`.
 This prevents name collisions when multiple servers expose tools with the same name.
+
+## What a tool does
+
+A server may annotate each tool with the four MCP hints, and each one becomes a flag of the
+`Tool` it builds:
+
+| Hint | Flag | Default |
+|---|---|---|
+| `readOnlyHint` | `read_only` | `False` |
+| `destructiveHint` | `destructive` | `True` |
+| `idempotentHint` | `idempotent` | `False` |
+| `openWorldHint` | `open_world` | `True` |
+
+The defaults are the defaults of the protocol, so a tool a server says nothing about counts as
+destructive and as reaching the outside world. A caller that approves calls on its own stops
+at it. A hint whose value is not a boolean is ignored and logged, because a wrong type says
+nothing about the call.
+
+`destructive` is not the opposite of `read_only`. A tool that declares `destructiveHint:
+false` without `readOnlyHint` changes something and destroys nothing, such as a tool that
+appends a record.
+
+A server that spells a hint without its `Hint` suffix, or in snake case, is read too. Hints
+inform the host and are not enforced: the permission rules still apply to every call.
 
 ## Multiple servers
 

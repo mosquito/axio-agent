@@ -170,7 +170,11 @@ async def test_two_tool_turns_preserve_parallel_signatures_and_usage(tmp_path: P
         transport.project = "project"
         transport.model = ModelSpec(MODEL, frozenset({Capability.text, Capability.tool_use, Capability.reasoning}))
         agent = Agent(system="system", transport=transport, tools=[Tool(name="add", handler=add)])
-        events = [event async for event in agent.run_stream("use add twice", MemoryContextStore())]
+        store = MemoryContextStore()
+        events = [event async for event in agent.run_stream("use add twice", store)]
+        state = await store.get_context_usage()
+        assert state.used_tokens == 17 and state.model == "actual-serving-model"
+        assert state.last_usage and state.last_usage.cache_read_tokens == 3
         ends = [e for e in events if isinstance(e, IterationEnd)]
         starts = [e for e in events if isinstance(e, IterationStart)]
         assert len(ends) == len(starts) == 2

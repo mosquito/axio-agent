@@ -95,6 +95,7 @@ class AntigravityTransport:
     """
 
     display_name: ClassVar[str] = "Antigravity"
+    supports_cost_estimate: ClassVar[bool] = False
     env_vars: ClassVar[tuple[str, ...]] = ()
     auto_select: ClassVar[bool] = False
     supports_debug: ClassVar[bool] = False

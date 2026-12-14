@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 
 from textual.containers import VerticalScroll
 from textual.widgets import Markdown, Static
@@ -74,3 +75,41 @@ async def test_the_log_follows_the_answer(isolated_app: AgentApp) -> None:
         await pilot.pause()
 
         assert log.is_anchored
+
+
+async def test_a_card_opens_for_a_call_and_shows_the_change(isolated_app: AgentApp, tmp_path: Path) -> None:
+    # The content a patch replaces is gone by the time the tool reports, so the application
+    # reads the file before the call and builds the diff from what the arguments say.
+    app = isolated_app
+    target = tmp_path / "notes.txt"
+    target.write_text("one\ntwo\nthree\n")
+    arguments = {"file_path": "notes.txt", "from_line": 2, "to_line": 2, "content": "second\n"}
+    async with app.run_test() as pilot:
+        await asyncio.wait_for(app.ready.wait(), 5)
+        log = app.query_one("#log", VerticalScroll)
+
+        app._keep_file_before("patch_file", arguments)
+        card = await app._mount_tool_card("t1", "patch_file")
+        assert card is not None
+        card.complete(
+            is_error=False,
+            content="20 bytes written",
+            tool_input=arguments,
+            diff=app._tool_diff("patch_file", arguments),
+        )
+        await pilot.pause()
+
+        assert log.children[-1] is card
+        assert card.diff is not None
+        assert "-two" in card.diff.plain and "+second" in card.diff.plain
+
+
+async def test_a_tool_that_changes_no_file_reads_nothing(isolated_app: AgentApp) -> None:
+    app = isolated_app
+    async with app.run_test():
+        await asyncio.wait_for(app.ready.wait(), 5)
+
+        app._keep_file_before("shell", {"command": "ls"})
+
+        assert app._file_before == {}
+        assert app._tool_diff("shell", {"command": "ls"}) is None

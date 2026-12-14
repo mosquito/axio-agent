@@ -16,7 +16,7 @@ from axio.testing import StubTransport, make_text_response, make_tool_use_respon
 from axio.tool import Tool
 
 import axio_tui.tools as _tools
-from axio_tui.tools import confirm, status_line, subagent, vision_analyze
+from axio_tui.tools import classify, status_line, subagent, vision_analyze
 
 
 class TestStatusLine:
@@ -39,13 +39,13 @@ class TestStatusLine:
 
 class TestConfirm:
     async def test_returns_verdict(self) -> None:
-        assert await confirm(verdict="SAFE", reason="harmless", category="read") == "SAFE"
+        assert await classify(verdict="SAFE", reason="harmless", category="read") == "SAFE"
 
     async def test_deny_verdict(self) -> None:
-        assert await confirm(verdict="DENY", reason="bad", category="exec") == "DENY"
+        assert await classify(verdict="DENY", reason="bad", category="exec") == "DENY"
 
     async def test_risky_verdict(self) -> None:
-        assert await confirm(verdict="RISKY", reason="maybe", category="write") == "RISKY"
+        assert await classify(verdict="RISKY", reason="maybe", category="write") == "RISKY"
 
 
 class TestSubAgent:

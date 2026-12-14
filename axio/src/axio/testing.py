@@ -116,8 +116,8 @@ def assert_static_model_transport_contract(transport: _StaticModelTransport) -> 
         assert Capability.text in spec.capabilities, f"{model_id!r} cannot accept text"
         assert spec.context_window > 0, f"{model_id!r} has a non-positive context window"
         assert spec.max_output_tokens > 0, f"{model_id!r} has a non-positive output token limit"
-        assert math.isfinite(spec.input_cost) and spec.input_cost >= 0, f"{model_id!r} has invalid input cost"
-        assert math.isfinite(spec.output_cost) and spec.output_cost >= 0, f"{model_id!r} has invalid output cost"
+        for rate in (spec.input_cost, spec.output_cost, spec.cache_read_cost, spec.cache_write_cost):
+            assert rate is None or (math.isfinite(rate) and rate >= 0), f"{model_id!r} has invalid token cost"
 
 
 def assert_stream_contract(events: Sequence[StreamEvent]) -> None:

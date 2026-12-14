@@ -265,15 +265,15 @@ wheels = [
 
 [[package]]
 name = "aiohttp-tiny-mcp"
-version = "0.5.8"
+version = "0.11.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiohttp" },
     { name = "pydantic" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/f4/7e/ca4e1e43537d966dca55c644adf80f5f9952332a36a3727c88ff57aae327/aiohttp_tiny_mcp-0.5.8.tar.gz", hash = "sha256:a9df6395fa52a5b025ccdbc87ba4f0648f34efee9d065d5fa1b1d0d2283ed437", size = 142454, upload-time = "2026-10-16T13:26:14.973Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/4d/0f/5caa56adb1d753afc9e4a14a78673e33d7445afb38f40e2012949ce9d77a/aiohttp_tiny_mcp-0.11.0.tar.gz", hash = "sha256:38ede500c00555214ce230a8953b5ff664fee315899dabd65fbe47f3aca73a6b", size = 237216, upload-time = "2026-12-07T09:20:39.332Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/4a/76/2e4f7e463e868c60a5dff09fbc0168e462ba3f69c1663e63e294e8e6e242/aiohttp_tiny_mcp-0.5.8-py3-none-any.whl", hash = "sha256:9ae42f62504f6fd33fac0c11e0998ba26fa19f2d47f05018378113475c37a356", size = 167426, upload-time = "2026-10-16T13:26:13.564Z" },
+    { url = "https://files.pythonhosted.org/packages/e8/90/8b9b74ed363aa3f0e15684ba3726e439c485c6bd320b35695a0e7366c6b2/aiohttp_tiny_mcp-0.11.0-py3-none-any.whl", hash = "sha256:6e6740ed1c729942b12d8245ccee7718d398d5095c3119252785622baa12f51c", size = 303481, upload-time = "2026-12-07T09:20:37.668Z" },
 ]
 
 [[package]]
@@ -632,7 +632,7 @@ provides-extras = ["local", "mcp", "openai", "google", "anthropic", "codex", "al
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "aiohttp-tiny-mcp", specifier = "~=0.5.8" },
+    { name = "aiohttp-tiny-mcp", specifier = "~=0.11.0" },
     { name = "axio-tools-local", editable = "axio-tools-local" },
     { name = "axio-tools-mcp", editable = "axio-tools-mcp" },
     { name = "axio-transport-google", editable = "axio-transport-google" },
@@ -812,7 +812,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "aiohttp", specifier = ">=3.11" },
-    { name = "aiohttp-tiny-mcp", specifier = "~=0.5.8" },
+    { name = "aiohttp-tiny-mcp", specifier = "~=0.11.0" },
     { name = "axio", editable = "axio" },
     { name = "pydantic", specifier = ">=2" },
     { name = "textual", marker = "extra == 'tui'", specifier = ">=2.1.0" },
@@ -1103,7 +1103,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "aiohttp", specifier = ">=3.11" },
-    { name = "aiohttp-tiny-mcp", marker = "extra == 'mcp'", specifier = "~=0.5.8" },
+    { name = "aiohttp-tiny-mcp", marker = "extra == 'mcp'", specifier = "~=0.11.0" },
     { name = "aiosqlite", specifier = ">=0.20" },
     { name = "argclass", specifier = ">=1.6" },
     { name = "axio", editable = "axio" },
@@ -1125,7 +1125,7 @@ provides-extras = ["history", "anthropic", "openai", "codex", "google", "local",
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "aiohttp-tiny-mcp", specifier = "~=0.5.8" },
+    { name = "aiohttp-tiny-mcp", specifier = "~=0.11.0" },
     { name = "axio-context-sqlite", editable = "axio-context-sqlite" },
     { name = "axio-tools-local", editable = "axio-tools-local" },
     { name = "axio-tools-mcp", editable = "axio-tools-mcp" },

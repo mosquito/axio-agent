@@ -38,7 +38,7 @@ Create a context store bound to one session.
 | `conn` | `aiosqlite.Connection` | - | Open database connection (from `connect()`) |
 | `session_id` | `str` | - | Unique identifier for this conversation session |
 | `project` | `str \| None` | `str(Path.cwd().resolve())` | Logical project scope used to group and list sessions. Defaults to the current working directory. |
-| `db_name` | `str` | `"axio_context"` | Prefix used for the database table names (`axio_context_messages`, `axio_context_tokens`). |
+| `db_name` | `str` | `"axio_context"` | Prefix used for the database table names (`axio_context_messages`, `axio_context_usage`). |
 
 Open a connection with `connect()`, then create a `SQLiteContextStore` bound to a
 session. The caller owns the connection and is responsible for closing it.
@@ -149,6 +149,16 @@ asyncio.run(main())
 ```
 
 ### Token accounting
+
+On first use, `connect()` moves old counts from `axio_context_tokens` to
+`axio_context_usage` in one transaction. Back up the database before the
+upgrade. Earlier versions cannot read the new counts. Old totals have no
+provider, model, cost or cache breakdown.
+
+Each new row stores counts and an optional cost estimate for one project,
+session, provider and model. `add_usage()` updates the row in one SQL statement.
+`get_usage_by_model()` returns all rows for the session. `get_usage()` returns
+the sum of the five token counts across models.
 
 `add_context_tokens(input_tokens, output_tokens)` atomically increments the
 stored token counts for the current session and project using a SQL UPSERT

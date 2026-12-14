@@ -55,17 +55,33 @@ def convert_tools(tools: list[Tool[Any]]) -> list[dict[str, Any]]:
     ]
 
 
-def tool_output(content: str | list[TextBlock | ImageBlock | AudioBlock | VideoBlock]) -> str | list[dict[str, Any]]:
-    """A tool result as the output this API takes.
+def audio_input(block: AudioBlock) -> dict[str, str]:
+    media = {"audio/mp3": "audio/mpeg", "audio/mpga": "audio/mpeg", "audio/m4a": "audio/mp4"}.get(
+        block.media_type, block.media_type
+    )
+    if media not in ("audio/wav", "audio/mpeg", "audio/mp4", "audio/ogg", "audio/webm"):
+        raise ValueError(f"Unsupported audio format {media}. Use a WAV file for raw PCM.")
+    prefix = f"data:{media};base64,"
+    if len(prefix) + 4 * ((len(block.data) + 2) // 3) > 50 * 1024**2:
+        raise ValueError("The audio data URL exceeds 50 MiB.")
+    return {"type": "input_audio", "audio_url": prefix + base64.b64encode(block.data).decode("ascii")}
 
-    ``json.dumps`` on the blocks raises. They are slotted dataclasses, not JSON. A tool that
-    returned anything but a string crashed the request before it was sent.
 
-    The API takes a string, or a list of ``input_text``, ``input_image`` and ``input_file`` parts.
-    Text and images travel as themselves. Audio and video have no part of their own here. They
-    are named in text instead. The model is told what the tool produced, rather than handed a turn
-    with a gap in it.
-    """
+def video_reference(file_id: str) -> ProviderBlock:
+    """Refer to a video in the OpenAI Files API."""
+    if not isinstance(file_id, str) or not file_id.strip():
+        raise ValueError("A video file ID is required.")
+    return ProviderBlock(
+        provider=PROVIDER,
+        kind="input_video_reference",
+        data={"type": "input_video_reference", "execution": "server", "file_id": file_id},
+    )
+
+
+def tool_output(
+    content: str | list[TextBlock | ImageBlock | AudioBlock | VideoBlock], *, audio: bool = False
+) -> str | list[dict[str, Any]]:
+    """Send supported media and describe other media in text."""
     if isinstance(content, str):
         return content
     parts: list[dict[str, Any]] = []
@@ -75,6 +91,8 @@ def tool_output(content: str | list[TextBlock | ImageBlock | AudioBlock | VideoB
         elif isinstance(block, ImageBlock):
             encoded = base64.b64encode(block.data).decode("ascii")
             parts.append({"type": "input_image", "image_url": f"data:{block.media_type};base64,{encoded}"})
+        elif isinstance(block, AudioBlock) and audio:
+            parts.append(audio_input(block))
         elif isinstance(block, (AudioBlock, VideoBlock)):
             parts.append({"type": "input_text", "text": f"[{block.media_type}, which this API takes no part for]"})
     # An empty list would say the tool returned nothing at all.
@@ -96,7 +114,9 @@ def _flush_text(items: list[dict[str, Any]], parts: list[dict[str, Any]]) -> Non
         parts.clear()
 
 
-def convert_messages(messages: list[Message], system: str) -> tuple[str, list[dict[str, Any]]]:
+def convert_messages(
+    messages: list[Message], system: str, *, audio: bool = False, video: bool = False
+) -> tuple[str, list[dict[str, Any]]]:
     """Convert axio Message list to Responses API input array.
 
     Returns (instructions, input_items).
@@ -113,7 +133,7 @@ def convert_messages(messages: list[Message], system: str) -> tuple[str, list[di
                         {
                             "type": "function_call_output",
                             "call_id": tr.tool_use_id,
-                            "output": tool_output(tr.content),
+                            "output": tool_output(tr.content, audio=audio),
                         }
                     )
             rest = [b for b in msg.content if not isinstance(b, ToolResultBlock)]
@@ -126,6 +146,16 @@ def convert_messages(messages: list[Message], system: str) -> tuple[str, list[di
                         encoded = base64.b64encode(b.data).decode("ascii")
                         data_uri = f"data:{b.media_type};base64,{encoded}"
                         content_parts.append({"type": "input_image", "image_url": data_uri})
+                    elif isinstance(b, AudioBlock):
+                        if not audio:
+                            raise ValueError("This model does not accept audio input.")
+                        content_parts.append(audio_input(b))
+                    elif isinstance(b, VideoBlock):
+                        raise ValueError("Upload the video and use video_reference(file_id).")
+                    elif isinstance(b, ProviderBlock) and b.provider == PROVIDER and b.kind == "input_video_reference":
+                        if not video:
+                            raise ValueError("This model does not accept video references.")
+                        content_parts.append(video_reference(b.data.get("file_id", "")).data)
                 if content_parts:
                     items.append({"role": "user", "content": content_parts})
 

@@ -6,9 +6,12 @@ import logging
 
 from .agent import Agent
 from .blocks import TextBlock, ToolResultBlock
-from .context import ContextStore, MemoryContextStore, SessionInfo
+from .context import ContextStore, MemoryContextStore, SessionInfo, UsageStore
 from .messages import Message
+from .models import ModelSpec
 from .transport import CompletionTransport
+from .types import Usage
+from .usage import ContextUsage, UsageByModel
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +31,7 @@ async def compact_context(
     *,
     keep_recent: int = 6,
     system_prompt: str = DEFAULT_COMPACTION_PROMPT,
+    usage_store: ContextStore | None = None,
 ) -> list[Message] | None:
     """Summarize old messages from *context*, keeping recent ones verbatim.
 
@@ -51,6 +55,12 @@ async def compact_context(
     except Exception:
         logger.warning("Context compaction failed, keeping original history", exc_info=True)
         return None
+    finally:
+        target = usage_store if usage_store is not None else context
+        if isinstance(target, AutoCompactStore):
+            target = target._store
+        for (provider, model), row in (await summary_ctx.get_usage_by_model()).items():
+            await target.add_usage(row.usage, provider=provider, model=model, cost=row.estimated_cost)
 
     return [
         Message(role="user", content=[TextBlock(text=summary)]),
@@ -67,24 +77,20 @@ def _find_safe_boundary(history: list[Message], keep_recent: int) -> int:
     return split
 
 
-class AutoCompactStore(ContextStore):
+class AutoCompactStore(UsageStore):
     """Delegating ``ContextStore`` wrapper that auto-compacts the inner store
     when token usage exceeds a threshold.  Works with any ``ContextStore``
     backend - ``MemoryContextStore``, ``SQLiteContextStore``, etc.
 
-    The threshold defaults to 75 % of ``transport.model.context_window``
-    (read via ``getattr``; falls back to 128 000 if the transport has no
-    ``model`` attribute).  Pass ``max_tokens`` explicitly to override.
+    Use the model limit or 75 % of the usable window. Set ``threshold``
+    for a different fraction. An explicit ``max_tokens`` takes priority.
 
-    Compaction fires from :meth:`add_context_tokens`, which the agent loop
+    Compaction fires from :meth:`add_usage`, which the agent loop
     calls immediately after ``IterationEnd``.  ``input_tokens`` there equals
     the real context size sent to the model in that iteration.
 
-    Internally, :meth:`_do_compact` forks the inner store before calling
-    ``compact_context``.  The fork acts as a stable snapshot.  The
-    summarisation agent reads from it while the live store remains writable.
-    The live store is only cleared and repopulated after the (async) summary
-    call returns.
+    The summary uses a snapshot in memory. Its usage belongs to the live
+    session. A failed summary leaves the original history in place.
 
     Example::
 
@@ -102,18 +108,30 @@ class AutoCompactStore(ContextStore):
         *,
         keep_recent: int = 6,
         max_tokens: int | None = None,
-        threshold: float = 0.75,
+        threshold: float | None = None,
     ) -> None:
         self._store = store
         self._transport = transport
         self._keep_recent = keep_recent
         self._threshold = threshold
-        if max_tokens is not None:
-            self._max_tokens = max_tokens
-        else:
-            model = getattr(transport, "model", None)
-            ctx_win: int = getattr(model, "context_window", 128_000) if model is not None else 128_000
-            self._max_tokens = int(ctx_win * threshold)
+        self._limit = max_tokens
+
+    @property
+    def _max_tokens(self) -> int:
+        if self._limit is not None:
+            return self._limit
+        model = getattr(self._transport, "model", None)
+        if not isinstance(model, ModelSpec):
+            model = ModelSpec("", context_window=getattr(model, "context_window", 128_000))
+        if self._threshold is not None:
+            return int(model.usable_context_window * self._threshold)
+        return model.compact_at
+
+    async def get_context_usage(self) -> ContextUsage:
+        return await self._store.get_context_usage()
+
+    async def set_context_usage(self, state: ContextUsage) -> None:
+        await self._store.set_context_usage(state)
 
     @property
     def session_id(self) -> str:
@@ -121,6 +139,10 @@ class AutoCompactStore(ContextStore):
 
     async def append(self, message: Message) -> None:
         await self._store.append(message)
+        if message.role == "user":
+            state = await self.get_context_usage()
+            if state.last_usage and state.used_tokens > self._max_tokens:
+                await self._do_compact()
 
     async def get_history(self) -> list[Message]:
         return await self._store.get_history()
@@ -134,19 +156,19 @@ class AutoCompactStore(ContextStore):
             await self._store.fork(),
             self._transport,
             keep_recent=self._keep_recent,
-            max_tokens=self._max_tokens,
+            max_tokens=self._limit,
             threshold=self._threshold,
         )
 
-    async def set_context_tokens(self, input_tokens: int, output_tokens: int) -> None:
-        await self._store.set_context_tokens(input_tokens, output_tokens)
+    async def get_usage_by_model(self) -> UsageByModel:
+        return await self._store.get_usage_by_model()
 
-    async def get_context_tokens(self) -> tuple[int, int]:
-        return await self._store.get_context_tokens()
+    async def replace_usage(self, rows: UsageByModel) -> None:
+        await self._store.replace_usage(rows)
 
-    async def add_context_tokens(self, input_tokens: int, output_tokens: int) -> None:
-        await self._store.add_context_tokens(input_tokens, output_tokens)
-        if input_tokens > self._max_tokens:
+    async def add_usage(self, usage: Usage, *, provider: str = "", model: str = "", cost: float | None = None) -> None:
+        await self._store.add_usage(usage, provider=provider, model=model, cost=cost)
+        if usage.total_tokens > self._max_tokens:
             await self._do_compact()
 
     async def close(self) -> None:
@@ -156,12 +178,14 @@ class AutoCompactStore(ContextStore):
         return await self._store.list_sessions()
 
     async def _do_compact(self) -> None:
-        snapshot = await self._store.fork()
-        compacted = await compact_context(snapshot, self._transport, keep_recent=self._keep_recent)
+        snapshot = await MemoryContextStore.from_context(self._store)
+        compacted = await compact_context(
+            snapshot, self._transport, keep_recent=self._keep_recent, usage_store=self._store
+        )
         if compacted is None:
             return
-        in_tok, out_tok = await self._store.get_context_tokens()
+        rows = await self._store.get_usage_by_model()
         await self._store.clear()
         for msg in compacted:
             await self._store.append(msg)
-        await self._store.set_context_tokens(in_tok, out_tok)
+        await self._store.replace_usage(rows)

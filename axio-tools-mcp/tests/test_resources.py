@@ -9,7 +9,7 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
-from aiohttp_tiny_mcp.client.base import BaseClient
+from aiohttp_tiny_mcp import Client
 from aiohttp_tiny_mcp.protocol.core import Operation
 from aiohttp_tiny_mcp.protocol.models import ReadResourceResult
 
@@ -34,7 +34,7 @@ async def test_resource_read_preserves_multiple_text_and_binary_contents(monkeyp
 async def test_template_pages_hold_stdio_lock(monkeypatch: pytest.MonkeyPatch) -> None:
     session = MCPSession(MCPServerConfig(name="s", command="unused"))
     session.lock = asyncio.Lock()
-    client = AsyncMock(spec=BaseClient)
+    client = Client("http://localhost")
     session.client = client
 
     async def pages(operation: Operation) -> AsyncIterator[dict[str, Any]]:

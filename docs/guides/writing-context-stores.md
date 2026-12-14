@@ -228,14 +228,14 @@ creates the store is responsible for closing it, typically with
 
 ## Token tracking
 
-The agent calls `add_context_tokens(input_tokens, output_tokens)` after
-every LLM iteration to accumulate usage data. The base class's default
-implementation delegates to `get_context_tokens()` and
-`set_context_tokens()`, both of which are no-ops. Tokens are therefore
-silently discarded unless you override at least `set_context_tokens` and
-`get_context_tokens`.
+The agent calls `add_usage()` after each iteration. For a full breakdown,
+implement `add_usage()`, `get_usage_by_model()` and `replace_usage()` in a
+subclass of `axio.context.UsageStore`. Store the provider and model with
+each count. A missing cost must remain unknown when you add counts.
 
-Override both methods together:
+The default `ContextStore.add_usage()` calls `add_context_tokens()` for
+compatibility. Stores that implement only the original methods keep the
+input and output totals.
 
 <!-- name: test_store_token_tracking -->
 ```python
@@ -267,7 +267,6 @@ class TokenTrackingStore(ContextStore):
 async def main():
     store = TokenTrackingStore()
 
-    # The agent calls add_context_tokens after each iteration.
     await store.add_context_tokens(100, 50)
     await store.add_context_tokens(200, 75)
 

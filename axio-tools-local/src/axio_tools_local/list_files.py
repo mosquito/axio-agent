@@ -5,8 +5,10 @@ import os
 import stat as stat_module
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from axio.field import StrictStr
+from axio.tool import ReadOnlyTool
 from axio.tool_access import file_access, tool_access
 
 
@@ -37,3 +39,7 @@ async def list_files(directory: StrictStr = ".") -> str:
         return "\n".join(lines) or "(empty directory)"
 
     return await asyncio.to_thread(_blocking)
+
+
+#: Published in the `axio.tools` entry points, where a bare handler would count as destructive.
+list_files_tool: ReadOnlyTool[Any] = ReadOnlyTool(name="list_files", handler=list_files, open_world=False)

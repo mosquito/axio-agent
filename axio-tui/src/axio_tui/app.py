@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import json
 import logging
-from collections.abc import Generator, Iterable, Mapping
-from dataclasses import dataclass, field, replace
+from collections.abc import Callable, Generator, Iterable, Mapping
+from dataclasses import replace
+from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
 from time import monotonic
@@ -15,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 import aiohttp
 import aiosqlite
 from axio.agent import Agent
+from axio.blocks import TextBlock
 from axio.compaction import compact_context
 from axio.context import ContextStore, MemoryContextStore, SessionInfo
 from axio.events import (
@@ -50,9 +53,12 @@ from axio.plugins import discover_tools as discover_tool_catalog
 from axio.selector import ToolSelector
 from axio.tool import Tool
 from axio.tool_args import ToolArgStream
+from axio.transport import TransportAuth
 from axio.types import INCOMPLETE
+from axio.usage import ContextUsage, format_usage, total_usage
 from pygments.token import Token  # type: ignore[import-untyped]
 from rich.markup import escape
+from rich.text import Text
 from textual.app import App, ComposeResult, SystemCommand
 from textual.binding import Binding
 from textual.containers import Container, VerticalScroll
@@ -77,15 +83,22 @@ from axio_tui.plugin import (
 from axio_tui.transport_registry import RoleBinding, TransportRegistry
 
 from . import tools as _tools
+from .login import AccountScreen, LoginScreen, account_label, account_lines
 from .mcp import MCPScreen
+from .mode import DESCRIPTIONS, Mode, answer, badge, cycle, parse
 from .options import StartupOptions
 from .paths import ConfigPaths, ConfigurationPaths
 from .permissions import ConfigRuleStore, PermissionsScreen, prompt_permission
-from .prompt import LAST_ITERATION_MESSAGE, SYSTEM_PROMPT
+from .prompt import CLASSIFIER_SYSTEM_PROMPT, LAST_ITERATION_MESSAGE, SYSTEM_PROMPT
 from .screens import ModelSelectScreen, PluginHubScreen, QuitDialog, SessionSelectScreen, ToolDetailScreen
 from .skills import SkillEntry, SkillsScreen, catalog_entries, instruction_entry, provider_entries
 from .sqlite_config import GLOBAL_PROJECT, ProjectConfig, connect_config
-from .tools import SUBAGENT_SYSTEM_PROMPT, _short, confirm
+from .thinking import DEFAULT as DEFAULT_THINKING
+from .thinking import Thinking, ThinkingSelectScreen
+from .thinking import apply as apply_thinking
+from .thinking import read as read_thinking
+from .toolcard import DIFF_SOURCE_BYTES, FILE_TOOLS, ToolCard, diff_for
+from .tools import SUBAGENT_SYSTEM_PROMPT, classify
 
 if TYPE_CHECKING:
     from axio_tools_local.provider import LocalBinding
@@ -161,58 +174,7 @@ def _citation_markdown(title: str | None, cited: str, url: str | None) -> str:
     return f" [{label}]({target})" if url else f" _[{label}]_"
 
 
-@dataclass
-class _ToolCallInfo:
-    name: str = ""
-    status: bool | None = None  # None=pending, True=ok, False=error
-    input: dict[str, Any] = field(default_factory=dict)
-    content: str = ""
-    live_args: dict[str, str] = field(default_factory=dict)  # live streaming args
-
-
-class _ThrottledStatic(Static):
-    """A Static that repaints at a fixed rate instead of once per change.
-
-    The reasoning pane and the tool line are written from the event stream, which delivers
-    deltas faster than a terminal shows them. A repaint per delta parsed the markup again and
-    refreshed the widget on every token, which starved the message loop and delayed input.
-    """
-
-    #: Repaints per second. Fast enough to read as live, slow enough to leave the loop free.
-    REPAINT_HZ = 20
-
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        #: What was last composed. Kept because Static gives no way to read it back.
-        self.shown = ""
-        self._shown_dirty = False
-        self._repaint_timer: Timer | None = None
-
-    def on_mount(self) -> None:
-        self._repaint_timer = self.set_interval(1 / self.REPAINT_HZ, self._repaint)
-        if not self._shown_dirty:
-            self._repaint_timer.pause()
-
-    def draw(self, content: str) -> None:
-        """Keep `content` as what this widget shows. The next tick puts it on screen."""
-        if content == self.shown:
-            return
-        self.shown = content
-        self._shown_dirty = True
-        if self._repaint_timer is not None:
-            self._repaint_timer.resume()
-
-    def _repaint(self) -> None:
-        """Draw what changed, and stop the timer while nothing does."""
-        if not self._shown_dirty:
-            if self._repaint_timer is not None:
-                self._repaint_timer.pause()
-            return
-        self._shown_dirty = False
-        self.update(self.shown)
-
-
-class _ThinkingWidget(Collapsible):
+class ThinkingWidget(Collapsible):
     """The model's reasoning, streamed as it arrives and kept in full afterwards.
 
     Expanded while the model reasons, and folded to one clickable line once the answer starts.
@@ -228,31 +190,31 @@ class _ThinkingWidget(Collapsible):
     TICK_HZ = 10
 
     DEFAULT_CSS = """
-    _ThinkingWidget {
+    ThinkingWidget {
         border: none;
         background: transparent;
         margin: 0;
         padding: 0;
     }
-    _ThinkingWidget > CollapsibleTitle {
+    ThinkingWidget > CollapsibleTitle {
         color: $text-muted;
         text-style: italic;
         padding: 0 1;
     }
-    _ThinkingWidget > Contents {
+    ThinkingWidget > Contents {
         border: none;
         padding: 0 0 0 2;
     }
     /* Rows of reasoning on screen. The rest is scrolled, not dropped. The pane streams
        beside the rest of the turn, and opens taller once it is there to be read. */
-    _ThinkingWidget #thinking-body {
+    ThinkingWidget #thinking-body {
         height: auto;
         max-height: 8;
     }
-    _ThinkingWidget #thinking-body.done {
+    ThinkingWidget #thinking-body.done {
         max-height: 20;
     }
-    _ThinkingWidget #thinking-body > Markdown {
+    ThinkingWidget #thinking-body > Markdown {
         margin: 0;
         color: $text-muted;
     }
@@ -346,85 +308,12 @@ class _ThinkingWidget(Collapsible):
         self.title = f"✻ thought for {self._elapsed:.1f}s{cost} · enter or click to expand"
 
 
-class _ToolStatusWidget(_ThrottledStatic):
-    """Single-line live-updating tool status tracker with clickable completed tools."""
-
-    DEFAULT_CSS = """
-    _ToolStatusWidget {
-        height: auto;
-        margin: 0;
-        padding: 0 1;
-    }
-    """
-
-    def __init__(self) -> None:
-        super().__init__("", classes="meta")
-        self._tools: dict[str, _ToolCallInfo] = {}  # keyed by tool_use_id
-
-    def track(self, tool_use_id: str, name: str) -> None:
-        self._tools[tool_use_id] = _ToolCallInfo(name=name)
-        self._refresh_content()
-
-    def update_arg(self, tool_use_id: str, event: ToolFieldStart | ToolFieldDelta | ToolFieldEnd) -> None:
-        """Update a field being streamed from ToolArgStream events."""
-        from axio.events import ToolFieldDelta, ToolFieldEnd, ToolFieldStart
-
-        if tool_use_id not in self._tools:
-            return
-        info = self._tools[tool_use_id]
-
-        if isinstance(event, ToolFieldStart):
-            # Start a new field
-            info.live_args[event.key] = ""
-        elif isinstance(event, ToolFieldDelta):
-            # Append to existing field
-            current = info.live_args.get(event.key, "")
-            info.live_args[event.key] = current + event.text
-        elif isinstance(event, ToolFieldEnd):
-            # Finalize field - convert to final value
-            pass  # Already updated via delta
-
-        self._refresh_content()
-
-    def complete(
-        self, tool_use_id: str, *, is_error: bool, content: str = "", tool_input: dict[str, Any] | None = None
-    ) -> None:
-        if tool_use_id in self._tools:
-            info = self._tools[tool_use_id]
-            info.status = not is_error
-            info.content = content
-            info.input = tool_input or {}
-        self._refresh_content()
-
-    def _refresh_content(self) -> None:
-        parts: list[str] = []
-        for tid, info in self._tools.items():
-            if info.status is None:
-                # Show live args while pending
-                args_parts = [f"{k}={_short(v, 30)}" for k, v in info.live_args.items()]
-                args_str = f" [dim]({', '.join(args_parts)})[/]" if args_parts else ""
-                parts.append(f"[yellow]{info.name} ⏳{args_str}[/]")
-            elif info.status:
-                parts.append(f"[@click=show_detail('{tid}')][green]{info.name} ✓[/][/]")
-            else:
-                parts.append(f"[@click=show_detail('{tid}')][red]{info.name} ✗[/][/]")
-        self.draw("[dim]tools:[/] " + "  ".join(parts))
-
-    def action_show_detail(self, tool_use_id: str) -> None:
-        info = self._tools.get(tool_use_id)
-        if info is None:
-            return
-        is_error = info.status is not None and not info.status
-        self.app.push_screen(ToolDetailScreen(info.name, info.input, info.content, is_error))
-
-
 class ModelRole(StrEnum):
     CHAT = "chat"
     COMPACT = "compact"
     SUBAGENT = "subagent"
     GUARD = "guard"
     VISION = "vision"
-    REASONING = "reasoning"
 
 
 class ModelRoleSelectScreen(ModalScreen[ModelRole | None]):
@@ -479,8 +368,11 @@ _ROLE_LABELS: dict[ModelRole, str] = {
     ModelRole.SUBAGENT: "Subagent",
     ModelRole.GUARD: "Guard",
     ModelRole.VISION: "Vision",
-    ModelRole.REASONING: "Reasoning",
 }
+
+#: Frames of the line that says a run is alive, and how often it is drawn.
+RUN_SPINNER = "|/-\\"
+RUN_STATUS_HZ = 8
 
 DB_PATH = Path.home() / ".local" / "share" / "axio-tui" / "axio.db"
 
@@ -520,6 +412,7 @@ class _ApplicationGuard(PermissionGuard):
     async def check(self, tool: Tool[Any], **kwargs: Any) -> dict[str, Any]:
         if tool.name in self.app._disabled_plugins:
             raise GuardError("Tool is disabled")
+        self.app._keep_file_before(tool.name, kwargs)
         for name, names in self.app._guard_tool_map.items():
             if name in self.app._disabled_guards or name in {"path", "llm"}:
                 continue
@@ -548,6 +441,7 @@ class AgentApp(App[None]):
         Binding("ctrl+c", "quit", "Quit"),
         Binding("ctrl+l", "clear_log", "Clear"),
         Binding("escape", "stop_agent", "Stop", show=False),
+        Binding("ctrl+y", "cycle_mode", "Mode"),
         Binding("f12", "toggle_dev_console", "DevConsole", show=False),
         Binding("alt+up", "nav_up", "Prev Msg"),
         Binding("alt+down", "nav_down", "Next Msg"),
@@ -595,7 +489,7 @@ class AgentApp(App[None]):
         display: block;
     }
     #status {
-        height: 1;
+        height: auto;
         background: $surface;
         color: $text-muted;
         padding: 0 1;
@@ -634,15 +528,18 @@ class AgentApp(App[None]):
         self._permissions = PolicyGuard(
             self.paths.project_root, self._permission_prompt, advisor=self._permission_advice
         )
+        #: What the application answers when a call needs permission. Every session starts
+        #: in auto mode so the agent works autonomously without stopping for prompts.
+        self.mode = Mode.AUTO
         self._current_md: Markdown | None = None
         #: Appends to the answer being written. Kept because `Markdown.update` reparses and
         #: remounts the whole document, which costs more the longer the answer gets.
         self._md_stream: MarkdownStream | None = None
         self._declined = False
-        self._thinking: _ThinkingWidget | None = None
-        self._last_input_tokens = 0
+        self._thinking: ThinkingWidget | None = None
+        self._context_usage = ContextUsage()
         #: Context token totals, read on a timer. The event stream must not wait for the store.
-        self._total_tokens = (0, 0)
+        self._usage_totals = total_usage({})
         self._chat_model: ModelSpec | None = None
         self._model_name = ""
         self._all_tools: list[Tool[Any]] = []
@@ -659,9 +556,21 @@ class AgentApp(App[None]):
         self._selector_labels: dict[str, str] = {}
         self._active_selector: str | None = None
         self._log_handler: _RichLogHandler | None = None
-        self._tool_status: _ToolStatusWidget | None = None
+        #: The card of every tool call of this turn, keyed by tool_use_id.
+        self._tool_cards: dict[str, ToolCard] = {}
+        #: What a file held before a file tool changed it, keyed by path. Read by the
+        #: guard, because the content the tool replaced is gone by the time it reports.
+        self._file_before: dict[str, str | None] = {}
         self._tool_arg_streams: dict[str, ToolArgStream] = {}  # keyed by tool_use_id
         self._agent_emoji = ""
+        #: What the run is doing, and since when. Drawn on a timer, so the line keeps moving
+        #: while the model is quiet.
+        self._run_phase = ""
+        self._run_started = 0.0
+        self._run_frame = 0
+        self._run_timer: Timer | None = None
+        #: What the model said through `status_line`, shown beside the phase.
+        self._agent_message = ""
         self._tools_plugins: dict[str, ToolsPlugin] = {}
         self._nav_index: int | None = None
 
@@ -883,6 +792,7 @@ class AgentApp(App[None]):
             self._transports.bind_tools()
 
             self._chat_transport = chat_transport
+            await self._restore_thinking()
 
             self._agent = Agent(
                 system=SYSTEM_PROMPT,
@@ -892,6 +802,7 @@ class AgentApp(App[None]):
                 selector=self._tool_selector,
                 transport=chat_transport,
                 last_iteration_message=LAST_ITERATION_MESSAGE,
+                before_turn=self._take_queued_input,
             )
 
             self._bind_workspace()
@@ -958,8 +869,8 @@ class AgentApp(App[None]):
             parts.extend(f"~~`{g}`~~" for g in disabled_guards)
             lines.append(f"**Guards:** {', '.join(parts)}")
 
-        scroll = self.query_one("#log", VerticalScroll)
-        if not scroll.is_attached:
+        scroll = self._log_view()
+        if scroll is None or not scroll.is_attached:
             return
         await scroll.mount(_Markdown("\n".join(lines)))
         scroll.scroll_end(animate=False)
@@ -1038,12 +949,70 @@ class AgentApp(App[None]):
         return sub_agent, context
 
     def _on_agent_status(self, message: str) -> None:
-        widget = self.query_one("#tui-status", Static)
-        widget.update(message)
-        widget.add_class("visible")
+        """What the model says it is doing, through the `status_line` tool."""
+        self._agent_message = message
+        self._draw_run_status()
+
+    def _log_view(self) -> VerticalScroll | None:
+        """The transcript, or None when it is gone.
+
+        A run can end while the application is closing, and the cleanup of that run must not
+        fail on a widget that is no longer mounted.
+        """
+        found = self.query("#log")
+        return found.first(VerticalScroll) if found else None
+
+    def _run_status(self) -> Static | None:
+        """The line of the run, or None when it is gone.
+
+        A run ends while the application may already be closing, and the last of the cleanup
+        must not fail on a widget that is no longer mounted.
+        """
+        found = self.query("#tui-status")
+        return found.first(Static) if found else None
+
+    def _start_run_status(self) -> None:
+        """Show that the run is alive, from the moment it starts.
+
+        Nothing arrives between the request and the first token, which is a long wait on a
+        model that reasons. Without this the screen stands still and says nothing.
+        """
+        self._run_started = monotonic()
+        self._agent_message = ""
+        self._run_phase = "waiting for the model"
+        line = self._run_status()
+        if line is None:
+            return
+        line.add_class("visible")
+        if self._run_timer is None:
+            self._run_timer = self.set_interval(1 / RUN_STATUS_HZ, self._draw_run_status)
+        self._draw_run_status()
+
+    def _draw_run_status(self) -> None:
+        """Redraw the line of the run. The spinner moving is what says the run is alive."""
+        if not self._is_running:
+            return
+        line = self._run_status()
+        if line is None:
+            return
+        self._run_frame = (self._run_frame + 1) % len(RUN_SPINNER)
+        took = monotonic() - self._run_started
+        said = f" - {escape(self._agent_message)}" if self._agent_message else ""
+        line.update(f"{RUN_SPINNER[self._run_frame]} {self._run_phase} {took:.1f}s{said}")
+
+    def _set_run_phase(self, phase: str) -> None:
+        """Name what the run is doing now. The spinner says that it is still doing it."""
+        if phase != self._run_phase:
+            self._run_phase = phase
+            self._agent_message = ""
 
     def _hide_agent_status(self) -> None:
-        self.query_one("#tui-status", Static).remove_class("visible")
+        if self._run_timer is not None:
+            self._run_timer.stop()
+            self._run_timer = None
+        line = self._run_status()
+        if line is not None:
+            line.remove_class("visible")
 
     async def _refresh_token_totals(self) -> None:
         """Read the context token totals and redraw the status line.
@@ -1053,13 +1022,15 @@ class AgentApp(App[None]):
         if self._chat_context_ is None:
             return
         try:
-            totals = await self._chat_context.get_context_tokens()
+            totals = total_usage(await self._chat_context.get_usage_by_model())
+            state = await self._chat_context.get_context_usage()
         except Exception:
             logger.debug("Context token totals unavailable", exc_info=True)
             return
-        if totals == self._total_tokens:
+        if totals == self._usage_totals and state == self._context_usage:
             return
-        self._total_tokens = totals
+        self._usage_totals = totals
+        self._context_usage = state
         await self._update_status()
 
     async def _update_status(self) -> None:
@@ -1068,17 +1039,31 @@ class AgentApp(App[None]):
         Called from the event stream, so it waits for nothing. The token totals come from the
         cache `_refresh_token_totals` keeps.
         """
-        total_in, total_out = self._total_tokens
-        parts: list[str] = []
+        usage = self._usage_totals.usage
+        parts: list[str] = [badge(self.mode)]
         if self._agent_emoji:
             parts.append(self._agent_emoji)
         parts.append(f"Model: {self._model_name}")
-        if self._chat_model is not None and self._last_input_tokens > 0:
-            ctx_win = self._chat_model.context_window
-            pct = self._last_input_tokens * 100 // ctx_win
-            parts.append(f"Context: {self._last_input_tokens:,} / {ctx_win:,} ({pct}%)")
-        parts.append(f"Tokens: {total_in:,} in / {total_out:,} out")
-        self.query_one("#status", Static).update("  |  ".join(parts))
+        thinking = self._thinking_state()
+        if thinking.current:
+            parts.append(f"Thinking: {thinking.current}")
+        account = self._account_label()
+        if account:
+            parts.append(f"[@click=show_accounts]Account: {account}[/]")
+        used = self._context_usage.used_tokens
+        window = self._chat_model.usable_context_window if self._chat_model else self._context_usage.context_window
+        if used and window:
+            parts.append(f"Context: ~{used:,} / {window:,} ({used * 100 // window}%)")
+        parts.append(f"Tokens: {usage.input_tokens:,} in / {usage.output_tokens:,} out")
+        if usage.input_tokens:
+            parts.append(f"Cached: {usage.cache_read_tokens:,} ({usage.cache_read_tokens / usage.input_tokens:.0%})")
+        if self._usage_totals.cost_label:
+            parts.append(self._usage_totals.cost_label)
+        # A run ends while the application may already be closing, and the last status update
+        # must not fail on a widget that is no longer mounted.
+        found = self.query("#status")
+        if found:
+            found.first(Static).update("  |  ".join(parts))
 
     async def _write_text(self, fragment: str) -> None:
         """Append `fragment` to the answer being written, and open one if there is none."""
@@ -1106,7 +1091,7 @@ class AgentApp(App[None]):
         self._current_md = None
         self._declined = False
 
-    async def _ensure_thinking(self) -> _ThinkingWidget:
+    async def _ensure_thinking(self) -> ThinkingWidget:
         """The widget this turn's reasoning goes to, mounted the first time there is any.
 
         Reasoning arrives before the answer, so the answer being written is closed first.
@@ -1117,15 +1102,15 @@ class AgentApp(App[None]):
         assert self._thinking is not None
         return self._thinking
 
-    async def _mount_thinking(self, *, before_answer: bool = False) -> _ThinkingWidget:
+    async def _mount_thinking(self, *, before_answer: bool = False) -> ThinkingWidget:
         """A thinking widget in the log, in front of the answer where the answer came first.
 
         Reasoning happens before the answer. The marker for reasoning a provider withheld is
         mounted once the answer is rendered, so it goes in front of that widget, not below it.
         """
-        self._thinking = _ThinkingWidget()
-        scroll = self.query_one("#log", VerticalScroll)
-        if not scroll.is_attached:
+        self._thinking = ThinkingWidget()
+        scroll = self._log_view()
+        if scroll is None or not scroll.is_attached:
             return self._thinking
         answer = self._current_md
         if before_answer and answer is not None and answer.is_attached:
@@ -1151,8 +1136,8 @@ class AgentApp(App[None]):
 
     async def _ensure_md(self) -> Markdown:
         if self._current_md is None:
-            scroll = self.query_one("#log", VerticalScroll)
-            if not scroll.is_attached:
+            scroll = self._log_view()
+            if scroll is None or not scroll.is_attached:
                 self._current_md = _Markdown("")
                 return self._current_md
             self._current_md = _Markdown("")
@@ -1165,8 +1150,8 @@ class AgentApp(App[None]):
     async def _write_meta(self, content: str) -> None:
         """Finish the answer, then mount a styled Static line."""
         await self._close_answer()
-        scroll = self.query_one("#log", VerticalScroll)
-        if not scroll.is_attached:
+        scroll = self._log_view()
+        if scroll is None or not scroll.is_attached:
             return
         await scroll.mount(Static(content, classes="meta"))
         scroll.scroll_end(animate=False)
@@ -1174,28 +1159,80 @@ class AgentApp(App[None]):
     async def _write_user(self, content: str) -> None:
         """Finish the answer, then mount a user message with distinct styling."""
         await self._close_answer()
-        scroll = self.query_one("#log", VerticalScroll)
-        if not scroll.is_attached:
+        scroll = self._log_view()
+        if scroll is None or not scroll.is_attached:
             return
         await scroll.mount(Static(content, classes="user-msg"))
         scroll.scroll_end(animate=False)
 
-    async def _ensure_tool_status(self) -> _ToolStatusWidget:
-        if self._tool_status is None:
-            await self._close_answer()
-            self._tool_status = _ToolStatusWidget()
-            scroll = self.query_one("#log", VerticalScroll)
-            if scroll.is_attached:
-                await scroll.mount(self._tool_status)
-                scroll.scroll_end(animate=False)
-        return self._tool_status
+    def _tool_diff(self, name: str, tool_input: Mapping[str, Any]) -> Text | None:
+        """The change a file tool made, or None for a tool that changed no file."""
+        if name not in FILE_TOOLS:
+            return None
+        path = str(tool_input.get("file_path", ""))
+        return diff_for(name, tool_input, self._file_before.pop(path, None))
+
+    def _keep_file_before(self, name: str, tool_input: Mapping[str, Any]) -> None:
+        """Read a file a tool is about to change, because the replaced content is then gone.
+
+        A file too large to hold, or one that cannot be read, leaves no snapshot and therefore
+        no diff. The call itself goes ahead either way.
+        """
+        if name not in FILE_TOOLS:
+            return
+        path = str(tool_input.get("file_path", ""))
+        if not path:
+            return
+        target = Path(path)
+        if not target.is_absolute():
+            target = self.paths.project_root / target
+        try:
+            if not target.is_file() or target.stat().st_size > DIFF_SOURCE_BYTES:
+                self._file_before[path] = None
+                return
+            self._file_before[path] = target.read_text()
+        except OSError:
+            self._file_before[path] = None
+
+    def _tool_by_name(self, name: str) -> Tool[Any] | None:
+        """The tool a call names, which is what declares the effects of that call."""
+        for tool in self._agent.get_tools() if self._agent is not None else self._active_tools:
+            if tool.name == name:
+                return tool
+        return None
+
+    async def _mount_tool_card(self, tool_use_id: str, name: str) -> ToolCard | None:
+        """Open a card for a call that starts, below the answer it interrupts."""
+        await self._close_answer()
+        tool = self._tool_by_name(name)
+        card = ToolCard(
+            tool_use_id,
+            name,
+            # An unknown tool reads as destructive, which is the default of a tool.
+            read_only=tool.read_only if tool is not None else False,
+            destructive=tool.destructive if tool is not None else True,
+        )
+        scroll = self._log_view()
+        if scroll is None or not scroll.is_attached:
+            return None
+        self._tool_cards[tool_use_id] = card
+        await scroll.mount(card)
+        scroll.anchor()
+        return card
 
     async def _handle_tool_field_event(
         self, event: ToolFieldStart | ToolFieldDelta | ToolFieldEnd, tool_use_id: str
     ) -> None:
-        """Handle streaming tool field events to show live args in UI."""
-        w = await self._ensure_tool_status()
-        w.update_arg(tool_use_id, event)
+        """Show an argument of a call while it still streams."""
+        from axio.events import ToolFieldDelta, ToolFieldStart
+
+        card = self._tool_cards.get(tool_use_id)
+        if card is None:
+            return
+        if isinstance(event, ToolFieldStart):
+            card.set_arg(event.key, "")
+        elif isinstance(event, ToolFieldDelta):
+            card.set_arg(event.key, card.live_args.get(event.key, "") + event.text)
 
     async def _path_guard_prompt_fn(self, msg: str) -> str:
         async with self._guard_lock:
@@ -1218,9 +1255,116 @@ class AgentApp(App[None]):
                 raise GuardError("Review dialog is unavailable")
 
     async def _permission_prompt(self, request: PermissionRequest) -> Approval:
-        return await prompt_permission(self, request)
+        """Answer a call that no rule covers, which is what the mode decides.
+
+        A rule that denies the call is applied before this, so no mode can approve it.
+        """
+        match answer(self.mode, request):
+            case "allow":
+                return Approval(decision="allow", lifetime="once")
+            case "deny":
+                raise GuardError(
+                    f"Plan mode allows reading only, and {request.tool} changes something. "
+                    "Report the change you would make, or ask the user to leave plan mode."
+                )
+            case "classify":
+                return await self._classified(request)
+            case _:
+                return await prompt_permission(self, request)
+
+    async def _take_queued_input(self, iteration: int) -> None:
+        """Put what the user typed during the run into the context, before the turn reads it.
+
+        A turn reads the history again, so a message placed here reaches the model on the next
+        turn instead of waiting for the whole run to end. The first turn carries the task
+        itself, and the results of the previous turn are already stored by now, so no tool call
+        is separated from its result.
+        """
+        if iteration == 1:
+            return
+        while not self._pending_input.empty():
+            task, widget = self._pending_input.get_nowait()
+            widget.update(f"[bold]You:[/] {task}")
+            stamp = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+            await self._chat_context.append(Message(role="user", content=[TextBlock(text=f"[{stamp}] {task}")]))
+            await self._tell_classifier(task)
+
+    async def _tell_classifier(self, task: str) -> None:
+        """Give the classifier the task of the user, which is what a verdict rests on.
+
+        Only what the user wrote. The output of tools stays out of that context.
+        """
+        remember = getattr(self._guard_instances.get("llm"), "remember_task", None)
+        if callable(remember):
+            try:
+                await remember(task)
+            except Exception:
+                logger.warning("The classifier did not keep the task", exc_info=True)
+
+    async def _classified(self, request: PermissionRequest) -> Approval:
+        """Let the classifier judge a destructive call, and report what it said.
+
+        The user is not in the loop here, so every verdict reaches the transcript. A
+        classifier that fails, answers nothing, or was never configured sends the call to the
+        user: silence does not approve anything.
+        """
+        classifier = self._guard_instances.get("llm")
+        assess = getattr(classifier, "assess", None)
+        tool = self._tool_by_name(request.tool)
+        if not callable(assess) or tool is None:
+            await self._write_meta(
+                f"[yellow]No classifier is configured, so {escape(request.tool)} needs your answer. "
+                "Set the Guard model role to let it judge calls.[/]"
+            )
+            return await prompt_permission(self, request)
+        try:
+            arguments = json.loads(request.arguments)
+        except ValueError:
+            arguments = {}
+        verdict = await assess(tool, **arguments)
+        await self._write_meta(f"[dim]classifier: {escape(verdict.verdict)} - {escape(verdict.reason)}[/]")
+        if verdict.verdict == "SAFE":
+            return Approval(decision="allow", lifetime="once")
+        if verdict.verdict == "DENY":
+            raise GuardError(f"The classifier refused {request.tool}: {verdict.reason}")
+        asked = replace(request, reason=f"{request.reason}\nClassifier: {verdict.reason}")
+        return await prompt_permission(self, asked)
+
+    async def set_mode(self, mode: Mode) -> None:
+        """Change what the application answers, and say so in the transcript."""
+        self.mode = mode
+        await self._update_status()
+        await self._write_meta(f"[dim]Mode: {mode.upper()} - {DESCRIPTIONS[mode]}[/]")
+
+    async def action_cycle_mode(self) -> None:
+        await self.set_mode(cycle(self.mode))
+
+    def _sign_in_command(self, name: str) -> None:
+        """A palette entry runs without awaiting, so the sign-in goes to a worker."""
+        self.run_worker(self._sign_in(name))
+
+    def _accounts_command(self, name: str) -> None:
+        self.run_worker(self._show_accounts(name))
+
+    def action_show_accounts(self) -> None:
+        """Open the accounts of the chat transport, which the status line links to."""
+        name = self._chat_transport_name()
+        if name is not None and self._transports.auth(name) is not None:
+            self.run_worker(self._show_accounts(name))
+
+    def _mode_setter(self, mode: Mode) -> Callable[[], None]:
+        """A palette entry runs without awaiting, so the change is handed to a worker."""
+
+        def select() -> None:
+            self.run_worker(self.set_mode(mode))
+
+        return select
 
     async def _permission_advice(self, tool: Tool[Any], arguments: Mapping[str, Any]) -> str:
+        if self.mode is Mode.AUTO:
+            # Auto mode asks the classifier itself, and the policy calls this before the
+            # prompt. Reviewing here as well would run the same model twice per call.
+            return ""
         if "llm" in self._disabled_guards or tool.name not in self._guard_tool_map.get("llm", set()):
             return ""
         reviewer = self._guard_instances.get("llm")
@@ -1245,8 +1389,8 @@ class AgentApp(App[None]):
                 from axio.context import MemoryContextStore as _MemCtx
 
                 guard_agent = Agent(
-                    system="You review tool calls for safety. Use the confirm tool to classify.",
-                    tools=[Tool(name="confirm", handler=confirm)],
+                    system=CLASSIFIER_SYSTEM_PROMPT,
+                    tools=[Tool(name="classify", handler=classify)],
                     transport=guard_transport,
                 )
                 guard_context = _MemCtx()
@@ -1289,8 +1433,6 @@ class AgentApp(App[None]):
                 models = self._transports.all_models()
             case ModelRole.VISION:
                 models = self._transports.all_models(Capability.vision)
-            case ModelRole.REASONING:
-                models = self._transports.all_models(Capability.reasoning)
             case _:
                 models = self._transports.all_models(Capability.tool_use)
         models = [(n, m) for n, m in models if n not in self._disabled_transports]
@@ -1317,6 +1459,7 @@ class AgentApp(App[None]):
                 self._chat_model = spec
                 self._model_name = spec.id
                 self.sub_title = spec.id
+                await self._restore_thinking()
             case ModelRole.VISION:
                 _tools.vision_transport = self._transports.make_transport(transport_name, spec)
             case ModelRole.GUARD:
@@ -1326,10 +1469,188 @@ class AgentApp(App[None]):
                     if instance is not None:
                         self._guard_instances["llm"] = instance
                         self._rebuild_agent_tools()
-            case ModelRole.COMPACT | ModelRole.SUBAGENT | ModelRole.REASONING:
+            case ModelRole.COMPACT | ModelRole.SUBAGENT:
                 pass  # stored in self._role_bindings, used on demand
         await self._update_status()
+        if role is ModelRole.CHAT and self._thinking_state().levels:
+            # The effort belongs to the model, so it is chosen where the model is.
+            self.push_screen(
+                ThinkingSelectScreen(self._model_name, self._thinking_state()),
+                self._on_thinking_for_chat_model,
+            )
+            return
+        self._show_role_select()
+
+    def _show_role_select(self) -> None:
         self.push_screen(ModelRoleSelectScreen(self._role_bindings), self._on_role_selected)
+
+    def _on_thinking_for_chat_model(self, value: str | None) -> None:
+        """Save the effort chosen with the model, then go back to the roles."""
+        self.run_worker(self._thinking_then_roles(value))
+
+    async def _thinking_then_roles(self, value: str | None) -> None:
+        if value is not None:
+            await self._set_thinking(value)
+        self._show_role_select()
+
+    def _chat_auth(self) -> TransportAuth | None:
+        """The account operations of the chat transport, or None when it uses a key."""
+        binding = self._role_bindings.get(ModelRole.CHAT)
+        if binding is None or self._chat_transport is None:
+            return None
+        return self._transports.auth(binding.transport)
+
+    def _account_label(self) -> str:
+        """The account the agent works under, for the status line."""
+        auth = self._chat_auth()
+        if auth is None:
+            return ""
+        return account_label(auth, self._chat_transport)
+
+    async def _sign_in(self, name: str) -> None:
+        """Sign in to `name`, through the screen of the transport when it has one.
+
+        Its own screen knows the provider and can take a pasted redirect URL, so it is
+        preferred. The generic screen serves a transport that publishes none.
+        """
+        if self._is_running or not self.ready.is_set():
+            await self._write_meta("[yellow]Stop the active run before changing accounts.[/]")
+            return
+        auth = self._transports.auth(name)
+        if auth is None:
+            await self._write_meta(f"[yellow]{escape(name)} signs in with a key, not an account.[/]")
+            return
+        screens = self._transports.settings_screens()
+        if name in screens:
+            await self._show_transport_settings(name, screens[name])
+            return
+        self.push_screen(
+            LoginScreen(name, self._transports.display_name(name), auth),
+            lambda account: self._on_signed_in(name, account),
+        )
+
+    def _on_signed_in(self, name: str, account: str | None) -> None:
+        if account is not None:
+            self.run_worker(self._after_sign_in(name, account))
+
+    async def _after_sign_in(self, name: str, account: str) -> None:
+        """Select the new account and rebuild the transport that now carries it."""
+        auth = self._transports.auth(name)
+        if auth is not None:
+            try:
+                await auth.select_account(None, account)
+            except Exception as error:
+                await self._write_meta(f"[yellow]{escape(str(error))}[/]")
+        await self._transports.save_settings(name, await self._transports.get_settings(name))
+        await self._activate_transport(name)
+        await self._update_status()
+        self.notify(f"Signed in to {self._transports.display_name(name)}")
+
+    async def _show_accounts(self, name: str) -> None:
+        """The accounts of `name`, with sign-in, selection and sign-out."""
+        auth = self._transports.auth(name)
+        if auth is None:
+            return
+        try:
+            description = await auth.describe_accounts(None, self._transports.get_transport(name))
+        except Exception as error:
+            description = f"Accounts are unavailable: {error}"
+        self.push_screen(
+            AccountScreen(self._transports.display_name(name), description, account_lines(description)),
+            lambda answer: self._on_account_action(name, answer),
+        )
+
+    def _on_account_action(self, name: str, answer: str | None) -> None:
+        if answer is not None:
+            self.run_worker(self._apply_account_action(name, answer))
+
+    async def _apply_account_action(self, name: str, answer: str) -> None:
+        if answer == AccountScreen.LOGIN:
+            await self._sign_in(name)
+            return
+        if answer == AccountScreen.LOGOUT:
+            await self._sign_out(name)
+            return
+        await self._after_sign_in(name, answer)
+
+    async def _sign_out(self, name: str) -> None:
+        """Sign the account of `name` out, which leaves the transport without one."""
+        if self._is_running or not self.ready.is_set():
+            await self._write_meta("[yellow]Stop the active run before changing accounts.[/]")
+            return
+        auth = self._transports.auth(name)
+        if auth is None or name not in self._transports.available:
+            await self._write_meta(f"[yellow]{escape(name)} has no account to sign out.[/]")
+            return
+        try:
+            await auth.logout(self._transports.get_transport(name))
+        except Exception as error:
+            await self._write_meta(f"[red]Sign-out failed: {escape(str(error))}[/]")
+            return
+        await self._update_status()
+        self.notify(f"Signed out of {self._transports.display_name(name)}")
+
+    def _chat_transport_name(self) -> str | None:
+        """The transport of the chat role, which is what /login and /logout act on."""
+        binding = self._role_bindings.get(ModelRole.CHAT)
+        return binding.transport if binding is not None else None
+
+    def _thinking_state(self) -> Thinking:
+        """What the chat model accepts for reasoning and what it is set to."""
+        return read_thinking(self._chat_transport)
+
+    def _thinking_key(self) -> str | None:
+        """Where the effort of the chat model is saved, which is per model.
+
+        Returns None while no model is bound, because there is nothing to save it for.
+        """
+        binding = self._role_bindings.get(ModelRole.CHAT)
+        if binding is None:
+            return None
+        return f"thinking.{self._transports.encode(binding.transport, binding.model.id)}"
+
+    async def _restore_thinking(self) -> None:
+        """Apply the effort saved for the chat model, which a new transport does not carry."""
+        key = self._thinking_key()
+        if key is None or self._chat_transport is None:
+            return
+        saved = await self._config.get(key)
+        if not saved:
+            return
+        try:
+            apply_thinking(self._chat_transport, saved)
+        except ValueError as error:
+            # The model no longer accepts it, so the saved value is of no further use.
+            logger.info("Saved reasoning effort %r rejected: %s", saved, error)
+            await self._config.set(key, "")
+
+    async def _set_thinking(self, value: str) -> None:
+        """Set the effort of the chat model, save it for that model, and report it."""
+        if self._chat_transport is None:
+            await self._write_meta("[yellow]No model is active.[/]")
+            return
+        try:
+            state = apply_thinking(self._chat_transport, value)
+        except ValueError as error:
+            await self._write_meta(f"[yellow]{escape(str(error))}[/]")
+            return
+        key = self._thinking_key()
+        if key is not None:
+            await self._config.set(key, state.current or DEFAULT_THINKING)
+        await self._update_status()
+        await self._write_meta(f"[dim]{escape(state.report())}[/]")
+
+    def _show_thinking_select(self) -> None:
+        """Offer the levels of the chat model, which is what the dialog is for."""
+        state = self._thinking_state()
+        if not state.levels:
+            self.run_worker(self._write_meta(f"[dim]{escape(state.report())}[/]"))
+            return
+        self.push_screen(ThinkingSelectScreen(self._model_name, state), self._on_thinking_selected)
+
+    def _on_thinking_selected(self, value: str | None) -> None:
+        if value is not None:
+            self.run_worker(self._set_thinking(value))
 
     def _create_context(self, session_id: str | None = None) -> ContextStore:
         if self._context_backend is not None:
@@ -1341,7 +1662,7 @@ class AgentApp(App[None]):
             self.notify("Stop the active run before starting a new chat.")
             return
         self._chat_context = self._create_context()
-        self._last_input_tokens = 0
+        await self._refresh_token_totals()
         await self.action_clear_log()
         await self._write_meta("[dim]--- New session ---[/]")
 
@@ -1369,8 +1690,7 @@ class AgentApp(App[None]):
         if self._context_backend is None:
             return
         self._chat_context = self._create_context(info.session_id)
-        self._last_input_tokens = 0
-        await self._update_status()
+        await self._refresh_token_totals()
         await self.action_clear_log()
         await self._write_meta(f"[dim]--- Restored session ({info.message_count} msgs): {info.preview} ---[/]")
         await self._render_history()
@@ -1401,39 +1721,35 @@ class AgentApp(App[None]):
                 if texts:
                     md = _Markdown("\n\n".join(texts))
                     await scroll.mount(md)
-                tool_blocks = [b for b in msg.content if isinstance(b, ToolUseBlock)]
-                if tool_blocks:
-                    w = _ToolStatusWidget()
-                    for b in tool_blocks:
-                        result_block = result_map.get(b.id)
-                        content_str = ""
-                        is_error = False
-                        if result_block is not None:
-                            is_error = result_block.is_error
-                            content_str = (
-                                result_block.content
-                                if isinstance(result_block.content, str)
-                                else "\n".join(tb.text for tb in result_block.content if isinstance(tb, TextBlock))
-                            )
-                        w.track(b.id, b.name)
-                        w.complete(b.id, is_error=is_error, content=content_str, tool_input=b.input)
-                    await scroll.mount(w)
+                for block in (b for b in msg.content if isinstance(b, ToolUseBlock)):
+                    result_block = result_map.get(block.id)
+                    content_str = ""
+                    is_error = False
+                    if result_block is not None:
+                        is_error = result_block.is_error
+                        content_str = (
+                            result_block.content
+                            if isinstance(result_block.content, str)
+                            else "\n".join(tb.text for tb in result_block.content if isinstance(tb, TextBlock))
+                        )
+                    card = ToolCard(block.id, block.name)
+                    await scroll.mount(card)
+                    # No diff: the file as it was before the call is not in the history.
+                    card.complete(is_error=is_error, content=content_str, tool_input=block.input, diff=None)
         scroll.scroll_end(animate=False)
 
     async def _replace_context(self, messages: list[Message]) -> None:
         """Create a fresh context and retain the conversation token counts."""
-        total_in, total_out = await self._chat_context.get_context_tokens()
+        rows = await self._chat_context.get_usage_by_model()
         # Compaction changes storage, but does not end the permission lifetime of this chat.
         self._chat_context_ = self._create_context()
         for msg in messages:
             await self._chat_context.append(msg)
-        if total_in or total_out:
-            await self._chat_context.set_context_tokens(total_in, total_out)
+        await self._chat_context.replace_usage(rows)
+        await self._refresh_token_totals()
 
     def _should_compact(self) -> bool:
-        if self._chat_model is None or self._last_input_tokens == 0:
-            return False
-        return self._last_input_tokens / self._chat_model.context_window > 0.7
+        return self._chat_model is not None and self._context_usage.used_tokens > self._chat_model.compact_at
 
     async def _compact_with_progress(self) -> list[Message] | None:
         """Run compaction while showing a live elapsed-time counter in the chat."""
@@ -1499,12 +1815,30 @@ class AgentApp(App[None]):
         yield SystemCommand("Reload Workspace", "Reload instructions, skills and MCP", self._reload_workspace)
         yield SystemCommand("Manage Plugins", "Configure tools and guards", self._show_plugin_hub)
         yield SystemCommand("Permissions", "Inspect and revoke chat or project rules", self._show_permissions)
+        if self._thinking_state().levels:
+            yield SystemCommand("Reasoning Effort", "Set how hard the chat model thinks", self._show_thinking_select)
+        for mode in Mode:
+            if mode is not self.mode:
+                yield SystemCommand(f"Mode: {mode.upper()}", DESCRIPTIONS[mode].capitalize(), self._mode_setter(mode))
         for pname, plugin in self._tools_plugins.items():
             yield SystemCommand(
                 f"Manage {plugin.label}",
                 f"Configure {plugin.label}",
                 lambda p=plugin: self._show_tools_plugin(p),
             )
+        for name in self._transports.auth_names():
+            label = self._transports.display_name(name)
+            yield SystemCommand(
+                f"Sign in to {label}",
+                f"Authorize a {label} account for this transport",
+                lambda n=name: self._sign_in_command(n),
+            )
+            if name in self._transports.available:
+                yield SystemCommand(
+                    f"Accounts ({label})",
+                    f"Switch the {label} account or sign out",
+                    lambda n=name: self._accounts_command(n),
+                )
         screens = self._transports.settings_screens()
         for name in self._transports.discovered:
             if name not in screens:
@@ -1540,10 +1874,14 @@ class AgentApp(App[None]):
         if importlib.util.find_spec("axio_tools_mcp") is not None:
             from .configuration import connection_configs, load_mcp_config
 
-            projects = await asyncio.to_thread(
-                load_mcp_config, self.paths, files=self.options.mcp_files, isolated=self.options.isolated
-            )
-            config["mcp"] = connection_configs(projects)
+            try:
+                projects = await asyncio.to_thread(
+                    load_mcp_config, self.paths, files=self.options.mcp_files, isolated=self.options.isolated
+                )
+                config["mcp"] = connection_configs(projects)
+            except Exception as exc:
+                logger.warning("Failed to load MCP configuration: %s", exc, exc_info=True)
+                await self._write_meta(f"[yellow]MCP configuration warning: {escape(str(exc))}[/]")
         elif self.options.mcp_files:
             await self._write_meta("[yellow]MCP configuration requires axio-tui[mcp].[/]")
         for name, error in self._provider_catalog.errors.items():
@@ -1792,6 +2130,7 @@ class AgentApp(App[None]):
             self._chat_model = cb.model
             self._model_name = cb.model.id
             self.sub_title = self._model_name
+            await self._restore_thinking()
             if self._agent is None:
                 self._rebuild_agent_tools()
                 self._agent = Agent(
@@ -1802,6 +2141,7 @@ class AgentApp(App[None]):
                     selector=self._tool_selector,
                     transport=self._chat_transport,
                     last_iteration_message=LAST_ITERATION_MESSAGE,
+                    before_turn=self._take_queued_input,
                 )
             else:
                 self._agent.transport = self._chat_transport
@@ -1970,8 +2310,52 @@ class AgentApp(App[None]):
             return
         message.input.value = ""
 
+        if value == "/usage":
+            ctx = self._chat_context
+            await self._write_meta(escape(format_usage(await ctx.get_usage_by_model(), await ctx.get_context_usage())))
+            return
+
         if value == "/permissions":
             self._show_permissions()
+            return
+
+        if value.split()[0] in {"/login", "/logout"}:
+            argument = value.split()[1] if len(value.split()) > 1 else None
+            name = argument or self._chat_transport_name()
+            if name is None:
+                await self._write_meta("[yellow]No transport is active. Name one: /login <transport>[/]")
+                return
+            if self._transports.auth(name) is None:
+                known = ", ".join(self._transports.auth_names()) or "none"
+                await self._write_meta(
+                    f"[yellow]{escape(name)} signs in with a key, not an account. "
+                    f"Transports with accounts: {escape(known)}.[/]"
+                )
+                return
+            if value.startswith("/login"):
+                await self._sign_in(name)
+            else:
+                await self._sign_out(name)
+            return
+
+        if value.split()[0] == "/thinking":
+            argument = value[len("/thinking") :].strip()
+            if argument:
+                await self._set_thinking(argument)
+            else:
+                await self._write_meta(f"[dim]{escape(self._thinking_state().report())}[/]")
+            return
+
+        if value.split()[0] == "/mode":
+            argument = value[len("/mode") :].strip()
+            if not argument:
+                await self._write_meta(f"[dim]Mode: {self.mode.upper()} - {DESCRIPTIONS[self.mode]}[/]")
+                return
+            mode = parse(argument)
+            if mode is None:
+                await self._write_meta("Usage: /mode [ask|auto|plan]")
+                return
+            await self.set_mode(mode)
             return
 
         if value.split()[0] in {"/skills", "/mcp", "/instructions", "/config"}:
@@ -2018,11 +2402,13 @@ class AgentApp(App[None]):
             return
 
         self._is_running = True
+        self._start_run_status()
+        await self._tell_classifier(task)
+        await self._refresh_token_totals()
         if self._should_compact():
             messages = await self._compact_with_progress()
             if messages is not None:
                 await self._replace_context(messages)
-                self._last_input_tokens = 0
                 await self._write_meta("[dim]--- Context compacted ---[/]")
 
         cancelled = False
@@ -2035,11 +2421,11 @@ class AgentApp(App[None]):
                     async for event in stream:
                         match event:
                             case ReasoningDelta(delta=delta):
-                                self._tool_status = None
+                                self._set_run_phase("thinking")
                                 self._agent_emoji = "🤔"
                                 await (await self._ensure_thinking()).add(delta)
                             case TextDelta(delta=delta):
-                                self._tool_status = None
+                                self._set_run_phase("writing the answer")
                                 self._agent_emoji = "💬"
                                 if self._thinking is not None:
                                     await self._thinking.collapse()
@@ -2047,7 +2433,6 @@ class AgentApp(App[None]):
                             case Refusal(text=text, category=category, blocked_input=blocked):
                                 # Rendered, and not as ordinary text: a declined turn otherwise looked like the model
                                 # answering with nothing. The banner goes once, because a refusal arrives in fragments.
-                                self._tool_status = None
                                 self._agent_emoji = "🚫"
                                 if not self._declined:
                                     self._declined = True
@@ -2058,10 +2443,10 @@ class AgentApp(App[None]):
                             case Citation(cited_text=cited, title=title, url=url):
                                 await self._write_text(_citation_markdown(title, cited, url))
                             case ToolUseStart(tool_use_id=tid, name=name) if name != "status_line":
+                                self._set_run_phase(f"running {name}")
                                 self._agent_emoji = "🔧"
                                 await self._update_status()
-                                w = await self._ensure_tool_status()
-                                w.track(tid, name)
+                                await self._mount_tool_card(tid, name)
                                 # Start a new arg stream for this tool
                                 self._tool_arg_streams[tid] = ToolArgStream(tid)
                             case ToolInputDelta(tool_use_id=tid, partial_json=json_chunk):
@@ -2076,9 +2461,16 @@ class AgentApp(App[None]):
                                 content=content,
                                 input=inp,
                             ) if name != "status_line":
-                                w = await self._ensure_tool_status()
-                                w.complete(tid, is_error=is_error, content=content, tool_input=inp)
+                                card = self._tool_cards.get(tid)
+                                if card is not None:
+                                    card.complete(
+                                        is_error=is_error,
+                                        content=content,
+                                        tool_input=inp,
+                                        diff=self._tool_diff(name, inp),
+                                    )
                             case IterationEnd(usage=usage):
+                                self._set_run_phase("waiting for the model")
                                 # One arm, or a turn that reasoned skips the status update below.
                                 if self._thinking is None and usage.reasoning_tokens:
                                     # Billed for reasoning and none streamed: the provider
@@ -2086,7 +2478,6 @@ class AgentApp(App[None]):
                                     await self._mount_thinking(before_answer=True)
                                 await self._close_thinking(usage.reasoning_tokens)
                                 self._agent_emoji = "✅"
-                                self._last_input_tokens = usage.input_tokens
                                 await self._update_status()
                             case SessionEndEvent(stop_reason=reason):
                                 await self._close_thinking()
@@ -2095,8 +2486,10 @@ class AgentApp(App[None]):
                                     await self._write_meta(f"[red]Incomplete: {reason}[/]")
                                 else:
                                     await self._close_answer()
-                                self._tool_status = None
                             case Error(exception=exc):
+                                # The transport writes a short line for the user; the whole of
+                                # it goes to the log, which is the only place to see a cause.
+                                logger.warning("The run failed", exc_info=exc)
                                 describe = getattr(self._agent.transport, "format_error", str)
                                 detail = describe(exc) if isinstance(exc, Exception) else type(exc).__name__
                                 await self._write_meta(f"[red]Error: {escape(detail)}[/]")
@@ -2113,13 +2506,18 @@ class AgentApp(App[None]):
         except Exception as exc:
             await self._write_meta(f"[red]Error: {exc}[/]")
         finally:
-            self._is_running = False
             self._agent_emoji = ""
+            if not self.is_running:
+                # The application is closing. Its widgets are going with it, and the run has
+                # nothing left to tell anyone.
+                self._is_running = False
+                return
+            self._is_running = False
             self._hide_agent_status()
             # Drain stale queued messages on cancellation or error
             while not self._pending_input.empty():
                 self._pending_input.get_nowait()
-            self._tool_status = None
+            self._tool_cards.clear()
             await self._close_thinking()
             await self._update_status()
             if cancelled:
@@ -2154,11 +2552,8 @@ class AgentApp(App[None]):
         if not children or self._nav_index >= len(children):
             return
         widget = children[self._nav_index]
-        if isinstance(widget, _ToolStatusWidget):
-            for tid, info in widget._tools.items():
-                if info.status is not None:
-                    widget.action_show_detail(tid)
-                    return
+        if isinstance(widget, ToolCard) and widget.status is not None:
+            self.push_screen(ToolDetailScreen(widget.tool_name, widget.tool_input, widget.content, widget.is_error))
 
     def action_nav_up(self) -> None:
         children = self._nav_children()
@@ -2199,7 +2594,7 @@ class AgentApp(App[None]):
     async def action_clear_log(self) -> None:
         await self._close_answer()
         await self.query_one("#log", VerticalScroll).remove_children()
-        self._tool_status = None
+        self._tool_cards.clear()
         # Removed with every other child, so what is left here is a detached widget. Dropped
         # rather than folded, because the pane it pointed at is gone with the rest of the log.
         self._thinking = None

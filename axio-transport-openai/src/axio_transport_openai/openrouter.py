@@ -86,11 +86,15 @@ class OpenRouterTransport(ThinkingMixin, OpenAITransport):
         max_output_tokens = int(top.get("max_completion_tokens") or 8_000)
 
         pricing: dict[str, Any] = entry.get("pricing", {})
+        read = pricing.get("input_cache_read")
+        write = pricing.get("input_cache_write")
         return ModelSpec(
             id=entry["id"],
             context_window=context_window,
             max_output_tokens=max_output_tokens,
             capabilities=frozenset(caps),
-            input_cost=float(pricing.get("prompt", 0)) * 1_000_000,
-            output_cost=float(pricing.get("completion", 0)) * 1_000_000,
+            input_cost=float(pricing["prompt"]) * 1_000_000 if pricing.get("prompt") is not None else None,
+            output_cost=float(pricing["completion"]) * 1_000_000 if pricing.get("completion") is not None else None,
+            cache_read_cost=float(read) * 1_000_000 if read is not None else None,
+            cache_write_cost=float(write) * 1_000_000 if write is not None else None,
         )

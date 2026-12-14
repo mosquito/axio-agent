@@ -191,8 +191,8 @@ class TestThreshold:
 
         # cumulative tokens must survive compaction (they are totals, not context size)
         in_tok, out_tok = await inner.get_context_tokens()
-        assert in_tok == 500_002
-        assert out_tok == 20_000
+        assert in_tok == 500_002 + 10
+        assert out_tok == 20_000 + 5
 
     async def test_compact_failure_preserves_history(self) -> None:
         inner = MemoryContextStore()

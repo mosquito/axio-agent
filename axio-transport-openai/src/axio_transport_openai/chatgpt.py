@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncGenerator, Iterable
 from contextlib import AbstractAsyncContextManager, aclosing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, ClassVar, Literal
 
 import aiohttp
 from axio.blocks import (
+    AudioBlock,
     ContentBlock,
     ImageBlock,
     ProviderBlock,
@@ -24,6 +25,7 @@ from axio.models import Capability, ModelRegistry, ModelSpec
 from axio.tool import Tool
 from axio.types import Usage
 from axio_responses import ResponsesAPIError, convert_messages, convert_tools
+from axio_responses.request import PROVIDER as OPENAI_PROVIDER
 
 from .app_auth import ChatGPTAuth
 from .chatgpt_images import ChatGPTImageTransport
@@ -42,6 +44,8 @@ def validate_block(block: ContentBlock, role: str, model: ModelSpec) -> None:
     """Reject inputs that the shared Responses converter would drop or replace."""
     if isinstance(block, TextBlock):
         return
+    if isinstance(block, AudioBlock) and role in ("user", "tool") and Capability.audio in model.capabilities:
+        return
     if isinstance(block, ImageBlock) and role in ("user", "tool"):
         if Capability.vision not in model.capabilities:
             raise ValueError(f"Image input is not enabled for {model.id}.")
@@ -54,11 +58,33 @@ def validate_block(block: ContentBlock, role: str, model: ModelSpec) -> None:
                 validate_block(part, "tool", model)
         return
     if isinstance(block, ProviderBlock) and role == "assistant":
-        # Web search history is supported by this route. Other hosted tool output
-        # and injected tool declarations must not bypass current tool selection.
-        if block.provider == "openai" and block.kind == block.data.get("type") == "web_search_call":
+        # An item of another provider belongs to a conversation this account once had with
+        # that provider. The request builder drops it rather than replaying it, so a history
+        # carried over from another model stays usable here.
+        if block.provider != OPENAI_PROVIDER:
+            return
+        if block.kind == block.data.get("type") and block.kind in (
+            "web_search_call",
+            "clock_call",
+            "clock_call_output",
+            "reasoning_deadline",
+            "current_time_reminder",
+        ):
             return
     raise ValueError(f"ChatGPT subscription does not support {type(block).__name__} in {role} history.")
+
+
+def enable_persistent_reasoning(payload: dict[str, Any]) -> None:
+    """Set the public Responses deadline and add the hosted clock tool."""
+    if "truncation" in payload:
+        raise ValueError("Persistent reasoning does not support truncation.")
+    reasoning = dict(payload["reasoning"])
+    reasoning.pop("effort", None)
+    reasoning["experimental"] = {**reasoning.get("experimental", {}), "persistent": {"deadline": "24h"}}
+    payload["reasoning"] = reasoning
+    tools = payload.setdefault("tools", [])
+    if not any(tool.get("type") == "clock" for tool in tools):
+        tools.append({"type": "clock"})
 
 
 def build_chatgpt_payload(
@@ -69,6 +95,7 @@ def build_chatgpt_payload(
     *,
     reasoning_effort: str | None = None,
     reasoning_summary: str = "auto",
+    native: bool = False,
 ) -> dict[str, Any]:
     """Declare current tools at input position zero, then replay complete history.
 
@@ -86,12 +113,14 @@ def build_chatgpt_payload(
         raise ValueError(f"Unsupported reasoning effort {reasoning_effort!r} for {model.id}. Available: {available}.")
     if len({tool.name for tool in tools}) != len(tools):
         raise ValueError("ChatGPT function names must be unique.")
+    if not native and Capability.audio in model.capabilities:
+        model = replace(model, capabilities=model.capabilities - {Capability.audio})
     for message in messages:
         if message.role not in ("user", "assistant", "system"):
             raise ValueError(f"Unsupported message role: {message.role}")
         for block in message.content:
             validate_block(block, message.role, model)
-    instructions, items = convert_messages(messages, system)
+    instructions, items = convert_messages(messages, system, audio=Capability.audio in model.capabilities)
     for item in items:
         if item.get("role") == "system":
             item["role"] = "developer"
@@ -107,7 +136,21 @@ def build_chatgpt_payload(
     }
     if Capability.reasoning in model.capabilities:
         payload["reasoning"] = {"summary": reasoning_summary}
-        if reasoning_effort is not None:
+        if reasoning_effort == "persistent" and not native:
+            enable_persistent_reasoning(payload)
+        elif reasoning_effort is not None:
+            if reasoning_effort == "persistent":
+                reasoning_effort = "disabled"
+            elif reasoning_effort == "ultra":
+                levels = supported_reasoning_efforts(model)
+                metadata = model.metadata if isinstance(model, ChatGPTModel) else {}
+                preferred = metadata.get("multi_agent_reasoning_effort")
+                fixed = [level for level in levels if level not in ("ultra", "persistent")]
+                if not fixed:
+                    raise ValueError("Ultra requires a fixed reasoning effort.")
+                reasoning_effort = "max" if "max" in fixed else fixed[-1]
+                if preferred in fixed:
+                    reasoning_effort = preferred
             payload["reasoning"]["effort"] = reasoning_effort
     return payload
 
@@ -130,6 +173,7 @@ class ChatGPTTransport:
     """
 
     display_name: ClassVar[str] = "ChatGPT"
+    supports_cost_estimate: ClassVar[bool] = False
     env_vars: ClassVar[tuple[str, ...]] = ()
     auto_select: ClassVar[bool] = False
     supports_temperature: ClassVar[bool] = False
@@ -159,6 +203,7 @@ class ChatGPTTransport:
     ) -> None:
         self._executor = ChatGPTResponses(account, session, base_url, max_attempts, retry_base_delay)
         self.image_base_url = image_base_url
+        self.extended_context = False
         self._model_id = model
         known = {spec.id: spec for spec in model_specs}
         self._catalog = _Catalog(known)
@@ -186,7 +231,10 @@ class ChatGPTTransport:
 
     @property
     def model(self) -> ModelSpec | None:
-        return self.models.get(self._model_id) if self._model_id is not None else None
+        model = self.models.get(self._model_id) if self._model_id is not None else None
+        if self.extended_context and isinstance(model, ChatGPTModel):
+            return replace(model, context_window=model.max_context_window or model.context_window)
+        return model
 
     async def fetch_models(self) -> None:
         """Refresh this account's catalog. Failure invalidates it and propagates."""
@@ -198,7 +246,7 @@ class ChatGPTTransport:
         self._catalog.entries = ()
         self.models.clear()
         body = await self._executor.fetch_models()
-        entries = parse_models(body, self._catalog.known)
+        entries = parse_models(body, self._catalog.known, native=self.account.supports_images)
         if self.account.supports_images:
             image_models = tuple(m for m in CHATGPT_IMAGE_MODELS.values() if isinstance(m, ChatGPTImageModel))
             entries = tuple(e for e in entries if e.id not in CHATGPT_IMAGE_MODELS) + image_models
@@ -244,12 +292,13 @@ class ChatGPTTransport:
             client_id=account if account is not None else client_id,
         )
 
-    def with_model(self, model: str | ModelSpec) -> ChatGPTTransport:
+    def with_model(self, model: str | ModelSpec, *, extended_context: bool = False) -> ChatGPTTransport:
         """Select a visible catalog model while sharing the current account session."""
         model_id = model.id if isinstance(model, ModelSpec) else model
         if not self._catalog.loaded or model_id not in self.models.keys():
             raise ValueError("Fetch the account catalog and select a visible ChatGPT model.")
         clone = self.with_account(self.account, model=model_id)
+        clone.extended_context = extended_context
         clone._catalog = self._catalog
         return clone
 
@@ -292,6 +341,7 @@ class ChatGPTTransport:
             selected,
             reasoning_effort=self.reasoning_effort,
             reasoning_summary=self.reasoning_summary,
+            native=self.account.supports_images,
         )
         if self.account.supports_images:
             # Native Codex uses top-level function declarations, unlike plan sharing.

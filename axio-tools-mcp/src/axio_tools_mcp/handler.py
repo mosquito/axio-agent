@@ -2,15 +2,50 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Iterable
+import logging
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from types import MappingProxyType
 from typing import Any
 
 from aiohttp_tiny_mcp import CallToolResult, EmbeddedResource, TextContent, TextResourceContents
-from aiohttp_tiny_mcp.protocol.models import ToolDef
+from aiohttp_tiny_mcp.protocol.models import Hint, ToolDef
 from axio.tool import Tool
 
 from .session import MCPSession
+
+logger = logging.getLogger(__name__)
+
+
+def spellings(name: Hint) -> tuple[str, ...]:
+    """The names a server may use for one hint, the protocol name first.
+
+    The protocol name comes from the hint itself, so a later revision of it needs no change
+    here. The others follow for a server that drops the `Hint` suffix or writes snake case.
+    """
+    # `name.value` is the one-key mapping of the hint; its key is the protocol name.
+    protocol = str(next(iter(name.value)))
+    bare = protocol.removesuffix("Hint")
+    snake = "".join(f"_{letter.lower()}" if letter.isupper() else letter for letter in bare)
+    return tuple(dict.fromkeys((protocol, bare, snake)))
+
+
+def hint(annotations: Mapping[str, Any] | None, name: Hint, *, default: bool) -> bool:
+    """One tool hint a server declared, or `default` when it declared none.
+
+    A value that is not a boolean is ignored and reported, because a wrong type says nothing
+    about the call.
+    """
+    if annotations is None:
+        return default
+    for spelling in spellings(name):
+        if spelling not in annotations:
+            continue
+        value = annotations[spelling]
+        if isinstance(value, bool):
+            return value
+        logger.warning("MCP tool hint %s is %r, not a boolean; ignored", spelling, value)
+        return default
+    return default
 
 
 def result_text(result: CallToolResult) -> str:
@@ -61,6 +96,9 @@ def build_tools(session: MCPSession, definitions: Iterable[ToolDef]) -> list[Too
             description=description,
             session=session,
         )
+        # The defaults are the defaults of the protocol: a tool a server says nothing about
+        # is destructive and reaches the outside world.
+        annotations = definition.annotations
         tools.append(
             Tool(
                 name=tool_name,
@@ -68,6 +106,10 @@ def build_tools(session: MCPSession, definitions: Iterable[ToolDef]) -> list[Too
                 handler=handler,
                 schema=MappingProxyType(dict(definition.input_schema)),
                 permission_identity=session.config.permission_identity,
+                read_only=hint(annotations, Hint.READ_ONLY, default=False),
+                destructive=hint(annotations, Hint.DESTRUCTIVE, default=True),
+                idempotent=hint(annotations, Hint.IDEMPOTENT, default=False),
+                open_world=hint(annotations, Hint.OPEN_WORLD, default=True),
             )
         )
     return tools

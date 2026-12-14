@@ -7,8 +7,8 @@ from textual.containers import VerticalScroll
 from textual.widget import Widget
 from textual.widgets import Input, Static
 
-from axio_tui.app import _ToolStatusWidget
 from axio_tui.screens import ToolDetailScreen
+from axio_tui.toolcard import ToolCard
 
 
 class _NavApp(App[None]):
@@ -38,10 +38,9 @@ class _NavApp(App[None]):
         scroll = self.query_one("#log", VerticalScroll)
         for i in range(self._child_count):
             if i == self._tool_at:
-                w = _ToolStatusWidget()
-                await scroll.mount(w)
-                w.track("t1", "shell")
-                w.complete("t1", is_error=False, content="ok", tool_input={"cmd": "ls"})
+                card = ToolCard("t1", "shell")
+                await scroll.mount(card)
+                card.complete(is_error=False, content="ok", tool_input={"cmd": "ls"}, diff=None)
             else:
                 await scroll.mount(Static(f"Message {i}", classes="meta"))
         self.query_one("#input", Input).focus()
@@ -69,11 +68,8 @@ class _NavApp(App[None]):
         if not children or self._nav_index >= len(children):
             return
         widget = children[self._nav_index]
-        if isinstance(widget, _ToolStatusWidget):
-            for tid, info in widget._tools.items():
-                if info.status is not None:
-                    widget.action_show_detail(tid)
-                    return
+        if isinstance(widget, ToolCard) and widget.status is not None:
+            self.push_screen(ToolDetailScreen(widget.tool_name, widget.tool_input, widget.content, widget.is_error))
 
     def action_nav_up(self) -> None:
         children = self._nav_children()

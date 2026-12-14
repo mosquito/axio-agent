@@ -11,6 +11,7 @@ from typing import Any
 import aiohttp
 import pytest
 from aiohttp import web
+from axio import Agent, MemoryContextStore
 from axio.blocks import ImageBlock, ReasoningBlock, TextBlock, ToolResultBlock, ToolUseBlock
 from axio.events import (
     IterationEnd,
@@ -1032,8 +1033,8 @@ def test_registry_by_cost_chaining() -> None:
 
 def test_model_spec_cost_defaults() -> None:
     spec = ModelSpec(id="test")
-    assert spec.input_cost == 0.0
-    assert spec.output_cost == 0.0
+    assert spec.input_cost is None
+    assert spec.output_cost is None
 
 
 def test_openai_model_transport_contract() -> None:
@@ -1042,13 +1043,13 @@ def test_openai_model_transport_contract() -> None:
 
 def test_openai_models_have_costs() -> None:
     for model_id, spec in OPENAI_MODELS.items():
-        assert spec.input_cost > 0, f"{model_id} has no input_cost"
-        assert spec.output_cost > 0, f"{model_id} has no output_cost"
+        assert spec.input_cost is not None and spec.input_cost > 0, f"{model_id} has no input_cost"
+        assert spec.output_cost is not None and spec.output_cost > 0, f"{model_id} has no output_cost"
 
 
 def test_openai_models_cheapest_first() -> None:
     ordered = OPENAI_MODELS.by_cost()
-    costs = [spec.input_cost for spec in ordered.values()]
+    costs = [spec.input_cost for spec in ordered.values() if spec.input_cost is not None]
     assert costs == sorted(costs)
 
 
@@ -1601,7 +1602,7 @@ class TestGPT56Family:
             for m in ("gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna")
         }
         assert prices == {
-            "gpt-5.6-sol": (4.0, 20.0),
+            "gpt-5.6-sol": (5.0, 30.0),
             "gpt-5.6-terra": (2.0, 12.0),
             "gpt-5.6-luna": (0.20, 1.20),
         }
@@ -2165,3 +2166,19 @@ class TestASavedSessionResumesAsItWasSaved:
         monkeypatch.setenv("OPENAI_API_KEY", "sk-mine")
 
         assert OpenAITransport.from_dict({"name": "x", "models": []}).api_key == "sk-mine"
+
+
+async def test_last_request_is_separate_from_session_totals(
+    fake_server: tuple[FakeOpenAIServer, str], transport: OpenAITransport
+) -> None:
+    server, _ = fake_server
+    context = MemoryContextStore()
+    agent = Agent(system="", transport=transport)
+    for _ in range(2):
+        server.responses.append(_text_chunks("ok"))
+        assert await agent.run("hello", context) == "ok"
+    state = await context.get_context_usage()
+    assert state.last_usage == Usage(10, 5)
+    assert state.requested_model == transport.model.id
+    assert state.used_tokens == 15
+    assert await context.get_usage() == Usage(20, 10)

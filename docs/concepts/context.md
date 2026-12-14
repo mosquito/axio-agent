@@ -320,23 +320,50 @@ asyncio.run(main())
 
 ### Token tracking
 
-`ContextStore` includes optional token tracking. The agent calls
-`add_context_tokens()` after every LLM iteration to accumulate usage:
+After each iteration the agent calls `add_usage(usage, provider=..., model=..., cost=...)`.
+Use `get_usage()` for session totals. Use `get_usage_by_model()` to group
+requests by transport name and the model that served each request.
+Each value contains the full `Usage` and an optional USD estimate.
 
-`add_context_tokens(input_tokens, output_tokens)`
-: Increment the stored token counts by the given amounts. The base
-  implementation delegates to `get_context_tokens()` and
-  `set_context_tokens()`.
+Use `await store.get_context_usage()` to read the current `ContextUsage`.
+The last reported request includes its response ID, provider, requested
+model, actual model and usable window when available. `used_tokens` includes
+the last input and output and an estimate for new text, including tool
+results. Cache reads already count as input. The estimate uses one token
+per four characters and excludes new media. The next provider report
+replaces this estimate. `remaining_tokens` is unknown without a window.
 
-`set_context_tokens(input_tokens, output_tokens)`
-: Overwrite the stored counts. No-op in the base class.
+Memory and SQLite stores retain this state on a fork. SQLite also restores
+it when you reopen the session. Old databases have no last request.
+Compaction starts a new estimate from the replacement messages. The
+summary request contributes to session totals only.
 
-`get_context_tokens() -> tuple[int, int]`
-: Return `(input_tokens, output_tokens)`. Returns `(0, 0)` in the base class.
+<!-- name: test_session_cache_usage -->
+```python
+import asyncio
+from axio import MemoryContextStore, Usage
+from axio.models import ModelSpec
 
-Both `MemoryContextStore` and `SQLiteContextStore` provide real storage for
-these values. Custom stores may override `set_context_tokens` and
-`get_context_tokens` to persist usage data.
+
+async def main():
+    store = MemoryContextStore()
+    model = ModelSpec("demo", input_cost=2, cache_read_cost=0.5, output_cost=5)
+    counts = Usage(100, 10, cache_read_tokens=80, reasoning_tokens=4)
+    await store.add_usage(counts, provider="test", model=model.id, cost=model.estimate_cost(counts))
+    rows = await store.get_usage_by_model()
+    assert rows["test", "demo"].estimated_cost == 0.00013
+    assert (await store.get_usage()).cache_read_tokens == 80
+    assert await store.get_context_tokens() == (100, 10)
+
+
+asyncio.run(main())
+```
+
+`set_usage()` replaces the session totals with one model entry.
+`replace_usage(rows)` restores a full breakdown. A fork copies the entries.
+Clearing a session removes its counts. The original methods still accept
+or return two counts. A call to `set_context_tokens()` replaces the breakdown
+with unattributed totals.
 
 <!-- name: test_token_tracking -->
 ```python
@@ -410,7 +437,7 @@ history when token usage crosses a threshold.
 ### AutoCompactStore
 
 `AutoCompactStore` wraps any `ContextStore` backend and compacts it
-transparently. It intercepts `add_context_tokens()`, which the agent loop
+transparently. It intercepts `add_usage()`, which the agent loop
 calls after every `IterationEnd` with the real context size for that
 iteration.
 
@@ -438,7 +465,7 @@ async def main():
         MemoryContextStore(),
         transport,  # same transport as the agent
         keep_recent=6,  # keep this many messages verbatim
-        threshold=0.75,  # compact at 75 % of context_window (default)
+        threshold=0.75,  # Override the model limit with 75% of the usable window.
     )
     result = await agent.run("Build a rate limiter", store)
 
@@ -446,9 +473,10 @@ async def main():
 asyncio.run(main())
 ```
 
-The threshold is read from `transport.model.context_window` via duck typing.
-It falls back to 128 000 if the transport has no `model` attribute. Pass
-`max_tokens` explicitly to override:
+The TUI and the store use `model.compact_at`. The default is 75% of the
+usable window when the model gives no limit. The store uses a window of
+128,000 tokens if the transport has no model. An explicit `threshold`
+overrides the model limit. An explicit `max_tokens` overrides both.
 
 <!-- name: test_auto_compact_explicit_max_tokens -->
 ```python
@@ -468,18 +496,17 @@ threshold and `keep_recent` settings.
 
 ### How it works
 
-1. The agent loop calls `context.add_context_tokens(usage.input_tokens, ...)`
+1. The agent loop calls `context.add_usage(usage, ...)`
    after each `IterationEnd`. `input_tokens` here is the actual context size
    sent to the model - not a cumulative sum. It counts cached tokens too,
    because every transport normalises it to an inclusive total (see
    {doc}`models`). Read as the provider reports it, a cache-heavy Anthropic
    turn would look tiny. Compaction would then never fire.
-2. If `input_tokens > max_tokens`, `_do_compact()` fires.
-3. `_do_compact()` forks the inner store first, giving `compact_context` a
-   stable snapshot while the live store remains writable.
+2. The store checks the last input and output against the limit. It also
+   checks the estimate after new user messages and tool results.
+3. `_do_compact()` takes a snapshot in memory for `compact_context`.
 4. After the (async) summarization agent returns, the live store is cleared
-   and repopulated with the compacted messages. Cumulative token counts are
-   preserved.
+   and repopulated with the compacted messages. Session totals include the summary request.
 
 ### `compact_context` - low-level function
 

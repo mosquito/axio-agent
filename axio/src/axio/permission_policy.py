@@ -29,6 +29,14 @@ class PermissionRequest:
     cwd: str
     reason: str = "No matching permission rule."
 
+    #: What the tool says about the call, copied from it so a prompt reads the effects without
+    #: the tool. The flags are a declaration of the provider, not a verified fact, so a policy
+    #: uses them to ask less, never to allow what a rule denies.
+    read_only: bool = False
+    destructive: bool = True
+    idempotent: bool = False
+    open_world: bool = True
+
     @property
     def files_only(self) -> bool:
         return bool(self.accesses) and all(
@@ -242,7 +250,17 @@ class PolicyGuard(PermissionGuard):
                 sort_keys=True,
             ).encode()
         ).hexdigest()
-        return PermissionRequest(tool.name, accesses, arguments, signature, str(cwd))
+        return PermissionRequest(
+            tool.name,
+            accesses,
+            arguments,
+            signature,
+            str(cwd),
+            read_only=tool.read_only,
+            destructive=tool.destructive,
+            idempotent=tool.idempotent,
+            open_world=tool.open_world,
+        )
 
     async def evaluate(self, request: PermissionRequest) -> tuple[Decision, str]:
         matches = [rule for rule in await self.rules() if rule.matches(request)]
