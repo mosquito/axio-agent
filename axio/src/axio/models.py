@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import ItemsView, Iterable, Iterator, KeysView, MutableMapping, ValuesView
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
+
+from .types import Usage
 
 
 class Capability(StrEnum):
@@ -33,6 +36,23 @@ class ModelSpec:
     context_window: int = 128000
     input_cost: float = 0.0
     output_cost: float = 0.0
+    cache_read_cost: float | None = field(default=None, kw_only=True)
+    cache_write_cost: float | None = field(default=None, kw_only=True)
+
+    def estimate_cost(self, usage: Usage) -> float | None:
+        """Estimate USD at the configured rates per million tokens."""
+        total = 0.0
+        for count, rate in (
+            (usage.uncached_input_tokens, self.input_cost),
+            (usage.cache_read_tokens, self.cache_read_cost),
+            (usage.cache_write_tokens, self.cache_write_cost),
+            (usage.output_tokens, self.output_cost),
+        ):
+            if count:
+                if rate is None or not math.isfinite(rate) or rate < 0:
+                    return None
+                total += count * rate
+        return total / 1_000_000
 
 
 class ModelRegistry(MutableMapping[str, ModelSpec]):

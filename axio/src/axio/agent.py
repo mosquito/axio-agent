@@ -30,6 +30,7 @@ from .events import (
     Error,
     ImageOutput,
     IterationEnd,
+    IterationStart,
     ProviderOutput,
     ReasoningDelta,
     ReasoningSignature,
@@ -47,7 +48,7 @@ from .events import (
 from .exceptions import StreamError
 from .instructions import LOAD_INSTRUCTION_TOOL, Instruction, InstructionState, LoadedInstruction
 from .messages import Message
-from .models import Capability
+from .models import Capability, ModelSpec
 from .permission import PermissionGuard
 from .plugins import ToolProvider, collect_tools
 from .selector import ToolSelector
@@ -265,6 +266,7 @@ class _Turn:
     #: Calls whose arguments would not parse, so nothing may be dispatched from them.
     malformed: set[str] = field(default_factory=set)
     usage: Usage = Usage(0, 0)
+    model: str | None = None
     #: None until the transport says why it stopped. Defaulted to end_turn, a stream that simply
     #: ended stored half an answer as a whole one.
     stop_reason: StopReason | None = None
@@ -657,6 +659,19 @@ class Agent:
             made.append(ToolResultBlock(tool_use_id=block.id, content=text, is_error=True))
         return made
 
+    async def _record_usage(self, context: ContextStore, turn: _Turn, usage: Usage) -> None:
+        transport = self.transport
+        provider = getattr(transport, "name", None) or type(transport).__name__
+        spec = getattr(transport, "model", None)
+        model = turn.model or getattr(spec, "id", None) or ""
+        if model and model != getattr(spec, "id", None):
+            registry = getattr(transport, "models", None)
+            spec = registry.get(model) if isinstance(registry, Mapping) else None
+        cost = None
+        if isinstance(spec, ModelSpec) and getattr(transport, "supports_cost_estimate", True):
+            cost = spec.estimate_cost(usage)
+        await context.add_usage(usage, provider=provider, model=model, cost=cost)
+
     async def _consume(
         self, stream: AsyncIterator[StreamEvent], turn: _Turn, context: ContextStore
     ) -> AsyncGenerator[StreamEvent, None]:
@@ -666,6 +681,8 @@ class Agent:
             async for event in stream:
                 yield event
                 match event:
+                    case IterationStart(model=model):
+                        turn.model = model
                     case TextDelta(index=at, delta=delta):
                         if at != turn.text_at:
                             # Where this part starts is where a proof for it has to cut.
@@ -715,7 +732,7 @@ class Agent:
                         turn.pending.clear()
                         turn.usage = turn.usage + usage
                         turn.stop_reason = reason
-                        await context.add_context_tokens(usage.input_tokens, usage.output_tokens)
+                        await self._record_usage(context, turn, usage)
         finally:
             # Left suspended, the HTTP response under it is released by the collector rather
             # than when the turn ended.
@@ -873,7 +890,7 @@ class Agent:
                     # Counted here as well: the message is stored either way, and a store that
                     # never counted it drifts further from the real context size every time,
                     # which is how autocompaction comes late.
-                    await context.add_context_tokens(partial.input_tokens, partial.output_tokens)
+                    await self._record_usage(context, turn, partial)
                     yield SessionEndEvent(stop_reason=StopReason.repetition, total_usage=total_usage)
                     session_end_emitted = True
                     return

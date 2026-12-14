@@ -7,6 +7,7 @@ from typing import Any, ClassVar
 
 import pytest
 from axio.models import ModelSpec
+from axio.types import Usage
 from textual.widgets import Input, Static
 
 from axio_tui.app import AgentApp, ModelRole
@@ -184,6 +185,21 @@ class TestTheRoles:
 
 class TestTheApplication:
     """The command, the status line and what is saved for the model."""
+
+    async def test_usage_after_context_replacement(self, isolated_app: AgentApp) -> None:
+        app = isolated_app
+        async with app.run_test() as pilot:
+            await asyncio.wait_for(app.ready.wait(), 5)
+            await app._chat_context.add_usage(Usage(100, 2, cache_read_tokens=75), model="demo", cost=0.01)
+            await app._replace_context([])
+            await app._refresh_token_totals()
+            assert "75 (75%)" in str(app.query_one("#status", Static).render())
+            app.query_one("#input", Input).value = "/usage"
+            await pilot.press("enter")
+            await pilot.pause()
+            lines = [child for child in app.query_one("#log").children if isinstance(child, Static)]
+            report = str(lines[-1].render())
+            assert "demo" in report and "75 cached" in report and "$0.01" in report
 
     async def test_the_command_reports_a_model_with_no_setting(self, isolated_app: AgentApp) -> None:
         app = isolated_app

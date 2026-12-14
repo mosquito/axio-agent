@@ -118,6 +118,7 @@ Use these commands in the input field or their equivalents in **Ctrl+P**:
 | `/instructions` or `/config` | Show instruction sources and redacted MCP configuration |
 | `/config reload` | Reload instructions, skills, and automatic MCP connections |
 | `/mode [ask\|auto\|plan]` | Show or change how much the agent may do without asking |
+| `/usage` | Show token counts, cache use and available cost estimates by model |
 | `/thinking [level]` | Show or change the reasoning effort of the chat model |
 | `/login [transport]` | Sign an account in to the chat transport, or to the one you name |
 | `/logout [transport]` | Sign the account out of that transport |

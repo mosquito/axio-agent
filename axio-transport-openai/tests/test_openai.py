@@ -1601,7 +1601,7 @@ class TestGPT56Family:
             for m in ("gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna")
         }
         assert prices == {
-            "gpt-5.6-sol": (4.0, 20.0),
+            "gpt-5.6-sol": (5.0, 30.0),
             "gpt-5.6-terra": (2.0, 12.0),
             "gpt-5.6-luna": (0.20, 1.20),
         }

@@ -93,8 +93,8 @@ class TestAutoCompactWithSQLite:
         await store.add_context_tokens(2, 0)
 
         in_tok, out_tok = await sqlite_store.get_context_tokens()
-        assert in_tok == 400_002
-        assert out_tok == 15_000
+        assert in_tok == 400_002 + 10
+        assert out_tok == 15_000 + 5
 
     async def test_sqlite_session_id_preserved(self, sqlite_store: SQLiteContextStore) -> None:
         """session_id of wrapper matches the inner SQLiteContextStore."""

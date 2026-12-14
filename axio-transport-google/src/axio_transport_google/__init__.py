@@ -146,6 +146,7 @@ GENAI_MODELS: ModelRegistry = ModelRegistry(
             capabilities=_RT,
             input_cost=0.75,
             output_cost=3.75,
+            cache_read_cost=0.075,
         ),
         ModelSpec(
             id="gemini-4-argon",
@@ -193,7 +194,8 @@ GENAI_MODELS: ModelRegistry = ModelRegistry(
             max_output_tokens=65_536,
             capabilities=_RT,
             input_cost=0.25,
-            output_cost=1.50,
+            output_cost=1.5,
+            cache_read_cost=0.025,
         ),
         ModelSpec(
             id="gemini-3.1-pro-preview",
@@ -202,6 +204,7 @@ GENAI_MODELS: ModelRegistry = ModelRegistry(
             capabilities=_RT,
             input_cost=2.0,
             output_cost=12.0,
+            cache_read_cost=0.2,
         ),
         ModelSpec(
             id="gemini-3-flash-preview",
@@ -1313,6 +1316,8 @@ class GoogleTransport(CompletionTransport, ImageGenTransport, VideoGenTransport,
                     "capabilities": sorted(c.value for c in m.capabilities),
                     "input_cost": m.input_cost,
                     "output_cost": m.output_cost,
+                    "cache_read_cost": m.cache_read_cost,
+                    "cache_write_cost": m.cache_write_cost,
                 }
                 for m in self.models.values()
             ],
@@ -1356,6 +1361,8 @@ class GoogleTransport(CompletionTransport, ImageGenTransport, VideoGenTransport,
                     ),
                     input_cost=float(m.get("input_cost", 0.0)),
                     output_cost=float(m.get("output_cost", 0.0)),
+                    cache_read_cost=float(m["cache_read_cost"]) if m.get("cache_read_cost") is not None else None,
+                    cache_write_cost=float(m["cache_write_cost"]) if m.get("cache_write_cost") is not None else None,
                 )
                 for m in data.get("models", [])
             ]

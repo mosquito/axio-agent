@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio as _asyncio
 import json
 import logging
+import math
 from pathlib import Path
 
 import aiohttp
@@ -57,7 +58,7 @@ class ModelEditScreen(ModalScreen["ModelSpec | _DeleteSentinel | None"]):
     def compose(self) -> ComposeResult:
         m = self._editing
         title = "Edit Model" if m else "Add Model"
-        with Container(id="me-edit"):
+        with ScrollableContainer(id="me-edit"):
             yield Static(f"[bold]{title}[/]")
             yield Static("Model ID:")
             yield Input(value=m.id if m else "", placeholder="e.g. llama3.2", id="me-id")
@@ -72,6 +73,10 @@ class ModelEditScreen(ModalScreen["ModelSpec | _DeleteSentinel | None"]):
             yield Input(value=str(m.input_cost) if m else "0", id="me-incost")
             yield Static("Output cost ($/1M tokens, 0 for free):")
             yield Input(value=str(m.output_cost) if m else "0", id="me-outcost")
+            yield Static("Cache read cost ($/1M tokens, blank for unknown)")
+            yield Input(value=str(m.cache_read_cost) if m and m.cache_read_cost is not None else "", id="me-read")
+            yield Static("Cache write cost ($/1M tokens, blank for unknown)")
+            yield Input(value=str(m.cache_write_cost) if m and m.cache_write_cost is not None else "", id="me-write")
             with Horizontal(classes="me-buttons"):
                 yield Button("Save", id="btn-save", variant="primary")
                 if m:
@@ -102,8 +107,15 @@ class ModelEditScreen(ModalScreen["ModelSpec | _DeleteSentinel | None"]):
             out = int(self.query_one("#me-out", Input).value.strip())
             in_cost = float(self.query_one("#me-incost", Input).value.strip() or "0")
             out_cost = float(self.query_one("#me-outcost", Input).value.strip() or "0")
+            read = self.query_one("#me-read", Input).value.strip()
+            write = self.query_one("#me-write", Input).value.strip()
+            read_cost = float(read) if read else None
+            write_cost = float(write) if write else None
+            for rate in (in_cost, out_cost, read_cost, write_cost):
+                if rate is not None and (not math.isfinite(rate) or rate < 0):
+                    raise ValueError
         except ValueError:
-            self.notify("Context window and max output must be integers", severity="error")
+            self.notify("Use whole token limits and nonnegative prices.", severity="error")
             return
         raw_caps = self.query_one("#me-caps", Input).value
         caps = frozenset(Capability(c.strip()) for c in raw_caps.split(",") if c.strip() in Capability.__members__)
@@ -115,6 +127,8 @@ class ModelEditScreen(ModalScreen["ModelSpec | _DeleteSentinel | None"]):
                 capabilities=caps,
                 input_cost=in_cost,
                 output_cost=out_cost,
+                cache_read_cost=read_cost,
+                cache_write_cost=write_cost,
             )
         )
 

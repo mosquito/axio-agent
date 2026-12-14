@@ -78,6 +78,8 @@ ANTHROPIC_MODELS: ModelRegistry = ModelRegistry(
             capabilities=_RT,
             input_cost=5.0,
             output_cost=25.0,
+            cache_read_cost=0.5,
+            cache_write_cost=6.25,
         ),
         ModelSpec(
             id="claude-sonnet-4-6",
@@ -86,6 +88,8 @@ ANTHROPIC_MODELS: ModelRegistry = ModelRegistry(
             capabilities=_RT,
             input_cost=3.0,
             output_cost=15.0,
+            cache_read_cost=0.3,
+            cache_write_cost=3.75,
         ),
         ModelSpec(
             id="claude-haiku-4-5",
@@ -94,6 +98,8 @@ ANTHROPIC_MODELS: ModelRegistry = ModelRegistry(
             capabilities=_RT,
             input_cost=1.0,
             output_cost=5.0,
+            cache_read_cost=0.1,
+            cache_write_cost=1.25,
         ),
         ModelSpec(
             id="claude-haiku-4-5-20251001",
@@ -102,6 +108,8 @@ ANTHROPIC_MODELS: ModelRegistry = ModelRegistry(
             capabilities=_RT,
             input_cost=1.0,
             output_cost=5.0,
+            cache_read_cost=0.1,
+            cache_write_cost=1.25,
         ),
         ModelSpec(
             id="claude-opus-4-5",
@@ -110,6 +118,8 @@ ANTHROPIC_MODELS: ModelRegistry = ModelRegistry(
             capabilities=_RT,
             input_cost=5.0,
             output_cost=25.0,
+            cache_read_cost=0.5,
+            cache_write_cost=6.25,
         ),
         ModelSpec(
             id="claude-sonnet-4-5",
@@ -118,6 +128,8 @@ ANTHROPIC_MODELS: ModelRegistry = ModelRegistry(
             capabilities=_RT,
             input_cost=3.0,
             output_cost=15.0,
+            cache_read_cost=0.3,
+            cache_write_cost=3.75,
         ),
     }
 )
@@ -812,6 +824,8 @@ class AnthropicTransport(CompletionTransport):
                     "capabilities": sorted(c.value for c in m.capabilities),
                     "input_cost": m.input_cost,
                     "output_cost": m.output_cost,
+                    "cache_read_cost": m.cache_read_cost,
+                    "cache_write_cost": m.cache_write_cost,
                 }
                 for m in self.models.values()
             ],
@@ -840,6 +854,8 @@ class AnthropicTransport(CompletionTransport):
                     ),
                     input_cost=float(m.get("input_cost", 0.0)),
                     output_cost=float(m.get("output_cost", 0.0)),
+                    cache_read_cost=float(m["cache_read_cost"]) if m.get("cache_read_cost") is not None else None,
+                    cache_write_cost=float(m["cache_write_cost"]) if m.get("cache_write_cost") is not None else None,
                 )
                 for m in data.get("models", [])
             ]

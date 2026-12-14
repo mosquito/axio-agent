@@ -235,7 +235,12 @@ async def test_fetch_models_populates_specs(
                     "instruct_type": "chatml",
                 },
                 "supported_parameters": ["temperature", "tools", "max_tokens"],
-                "pricing": {"prompt": "0.0000025", "completion": "0.00001", "request": "0", "image": "0"},
+                "pricing": {
+                    "prompt": "0.0000025",
+                    "completion": "0.00001",
+                    "input_cache_read": "0.00000125",
+                    "input_cache_write": "0",
+                },
             },
             {
                 "id": "openai/text-embedding-3-small",
@@ -261,6 +266,8 @@ async def test_fetch_models_populates_specs(
     assert Capability.vision in gpt4o.capabilities
     assert gpt4o.input_cost == pytest.approx(2.5)
     assert gpt4o.output_cost == pytest.approx(10.0)
+    assert gpt4o.cache_read_cost == pytest.approx(1.25)
+    assert gpt4o.cache_write_cost == 0
 
     emb = transport.models["openai/text-embedding-3-small"]
     assert emb.context_window == 8192

@@ -658,23 +658,29 @@ asyncio.run(main())
 
 ## Models
 
-| Model ID | Context | Max output | Capabilities | Price (in/out per M tokens) |
-|---|---|---|---|---|
-| `gpt-5.4` | 1,050,000 | 128,000 | text, vision, tool use | $10 / $40 |
-| `gpt-5.4-mini` | 400,000 | 128,000 | text, vision, tool use | $1.50 / $6 |
-| `gpt-5.4-nano` | 400,000 | 128,000 | text, tool use | $0.30 / $1.20 |
-| `gpt-5.1` | 400,000 | 128,000 | text, vision, tool use | $5 / $20 |
-| `gpt-5` | 400,000 | 128,000 | text, vision, tool use | $5 / $20 |
-| `gpt-5-mini` | 400,000 | 128,000 | text, vision, tool use | $1.25 / $5 |
-| `gpt-5-nano` | 400,000 | 128,000 | text, tool use | $0.25 / $1 |
-| `o4-mini` | 200,000 | 100,000 | text, reasoning, tool use | $1.10 / $4.40 |
-| `o3` | 200,000 | 100,000 | text, reasoning, tool use | $10 / $40 |
-| `o3-mini` | 200,000 | 100,000 | text, reasoning, tool use | $1.10 / $4.40 |
-| `gpt-4.1` | 1,047,576 | 32,768 | text, vision, tool use | $2 / $8 |
-| `gpt-4.1-mini` | 1,047,576 | 32,768 | text, vision, tool use | $0.40 / $1.60 |
-| `gpt-4.1-nano` | 1,047,576 | 32,768 | text, tool use | $0.10 / $0.40 |
-| `gpt-4o` | 128,000 | 16,384 | text, vision, tool use | $2.50 / $10 |
-| `gpt-4o-mini` | 128,000 | 16,384 | text, vision, tool use | $0.15 / $0.60 |
+| Model ID | Context | Max output | Capabilities |
+|---|---|---|---|
+| `gpt-5.4` | 1,050,000 | 128,000 | text, vision, tool use |
+| `gpt-5.4-mini` | 400,000 | 128,000 | text, vision, tool use |
+| `gpt-5.4-nano` | 400,000 | 128,000 | text, tool use |
+| `gpt-5.1` | 400,000 | 128,000 | text, vision, tool use |
+| `gpt-5` | 400,000 | 128,000 | text, vision, tool use |
+| `gpt-5-mini` | 400,000 | 128,000 | text, vision, tool use |
+| `gpt-5-nano` | 400,000 | 128,000 | text, tool use |
+| `o4-mini` | 200,000 | 100,000 | text, reasoning, tool use |
+| `o3` | 200,000 | 100,000 | text, reasoning, tool use |
+| `o3-mini` | 200,000 | 100,000 | text, reasoning, tool use |
+| `gpt-4.1` | 1,047,576 | 32,768 | text, vision, tool use |
+| `gpt-4.1-mini` | 1,047,576 | 32,768 | text, vision, tool use |
+| `gpt-4.1-nano` | 1,047,576 | 32,768 | text, tool use |
+| `gpt-4o` | 128,000 | 16,384 | text, vision, tool use |
+| `gpt-4o-mini` | 128,000 | 16,384 | text, vision, tool use |
+
+For the base rates in USD per million tokens, see `input_cost`, `cache_read_cost`,
+`cache_write_cost`, and `output_cost` on each model in `OPENAI_MODELS`.
+Use `model.estimate_cost(usage)` for an estimate. It returns `None` if a necessary
+rate is missing. See [OpenAI pricing](https://developers.openai.com/api/docs/pricing/)
+for other rates.
 
 The default model is `gpt-4.1-mini`.
 

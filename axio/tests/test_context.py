@@ -143,6 +143,14 @@ class _ConcreteContextStore(ContextStore):
 
 
 class TestContextStoreABC:
+    async def test_old_store_accepts_usage(self) -> None:
+        from axio.types import Usage
+
+        store = _ConcreteContextStore()
+        await store.add_usage(Usage(20, 2, cache_read_tokens=5), model="demo")
+        assert await store.get_usage() == Usage(20, 2)
+        assert await store.get_context_tokens() == (20, 2)
+
     async def test_from_history(self) -> None:
         msgs = [
             Message(role="user", content=[TextBlock(text="hello")]),

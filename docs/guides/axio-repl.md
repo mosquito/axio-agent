@@ -368,6 +368,7 @@ Text reads above 16 MiB fail without truncating content.
 |---|---|
 | `/model` | Show current model and list available models |
 | `/model <query>` | Switch to a model matching the query |
+| `/usage` | Show token counts, cache use and available cost estimates by model |
 | `/thinking [level]` | Show or set thinking level/budget; `default` clears ChatGPT reasoning effort |
 | `/temperature [val]` | Show or set sampling temperature |
 | `/max-tokens [val]` | Show or set max output tokens |

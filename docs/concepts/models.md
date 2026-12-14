@@ -11,7 +11,7 @@ A frozen dataclass describing a single model:
 
 <!-- name: test_model_spec -->
 ```python
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from axio.models import Capability
 
 
@@ -23,11 +23,12 @@ class ModelSpec:
     context_window: int = 128000
     input_cost: float = 0.0
     output_cost: float = 0.0
+    cache_read_cost: float | None = field(default=None, kw_only=True)
+    cache_write_cost: float | None = field(default=None, kw_only=True)
 ```
 
-`ModelSpec` fixes no unit for `input_cost` and `output_cost`. Whoever fills the
-registry decides. Every registry that ships with axio uses price per million
-tokens, so `input_cost=3.0` reads as $3 per million input tokens.
+Rates are in USD per million tokens. A zero rate means free.
+An unknown cache rate has the value `None`.
 
 ## Capability
 
@@ -214,13 +215,23 @@ assert (total.input_tokens, total.output_tokens) == (30, 13)
 assert (total.reasoning_tokens, total.cache_read_tokens) == (4, 6)
 ```
 
-### Counts, never money
+### Estimate token costs
 
-`Usage` reports tokens and nothing else. A cached token and a written one bill
-at different multipliers. `ModelSpec` carries only `input_cost` and
-`output_cost`, with no cached-input, cache-write or reasoning rate in the
-registry. A cached turn therefore cannot be priced from it. A caller that
-wants cost multiplies each slice by its own per-model rates.
+`ModelSpec.estimate_cost(usage)` applies the input rate to uncached input,
+the two cache rates to reads and writes, and the output rate to all output.
+Reasoning tokens already count as output. If a required rate is unknown,
+the estimate is `None`.
+
+Axio saves the estimate at request time. A change to a rate does not change
+previous estimates. The estimate uses the configured base rates. Long contexts,
+service tiers, cache retention, media and tool fees can change the invoice.
+See the [OpenAI](https://developers.openai.com/api/docs/pricing/),
+[Anthropic](https://platform.claude.com/docs/en/about-claude/pricing) and
+[Gemini](https://ai.google.dev/gemini-api/docs/pricing) price lists.
+
+Use `/usage` in the REPL or TUI to see a breakdown for the current session.
+The cache hit rate is the share of all input tokens read from cache.
+The report omits the total cost if any model has an unknown cost.
 
 A zero slice means the provider billed none of it, or reported no breakdown at
 all. Axio cannot tell those apart and does not pretend to.

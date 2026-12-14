@@ -55,6 +55,7 @@ from axio.tool import Tool
 from axio.tool_args import ToolArgStream
 from axio.transport import TransportAuth
 from axio.types import INCOMPLETE
+from axio.usage import format_usage, total_usage
 from pygments.token import Token  # type: ignore[import-untyped]
 from rich.markup import escape
 from rich.text import Text
@@ -488,7 +489,7 @@ class AgentApp(App[None]):
         display: block;
     }
     #status {
-        height: 1;
+        height: auto;
         background: $surface;
         color: $text-muted;
         padding: 0 1;
@@ -538,7 +539,7 @@ class AgentApp(App[None]):
         self._thinking: ThinkingWidget | None = None
         self._last_input_tokens = 0
         #: Context token totals, read on a timer. The event stream must not wait for the store.
-        self._total_tokens = (0, 0)
+        self._usage_totals = total_usage({})
         self._chat_model: ModelSpec | None = None
         self._model_name = ""
         self._all_tools: list[Tool[Any]] = []
@@ -1021,13 +1022,13 @@ class AgentApp(App[None]):
         if self._chat_context_ is None:
             return
         try:
-            totals = await self._chat_context.get_context_tokens()
+            totals = total_usage(await self._chat_context.get_usage_by_model())
         except Exception:
             logger.debug("Context token totals unavailable", exc_info=True)
             return
-        if totals == self._total_tokens:
+        if totals == self._usage_totals:
             return
-        self._total_tokens = totals
+        self._usage_totals = totals
         await self._update_status()
 
     async def _update_status(self) -> None:
@@ -1036,7 +1037,7 @@ class AgentApp(App[None]):
         Called from the event stream, so it waits for nothing. The token totals come from the
         cache `_refresh_token_totals` keeps.
         """
-        total_in, total_out = self._total_tokens
+        usage = self._usage_totals.usage
         parts: list[str] = [badge(self.mode)]
         if self._agent_emoji:
             parts.append(self._agent_emoji)
@@ -1051,7 +1052,11 @@ class AgentApp(App[None]):
             ctx_win = self._chat_model.context_window
             pct = self._last_input_tokens * 100 // ctx_win
             parts.append(f"Context: {self._last_input_tokens:,} / {ctx_win:,} ({pct}%)")
-        parts.append(f"Tokens: {total_in:,} in / {total_out:,} out")
+        parts.append(f"Tokens: {usage.input_tokens:,} in / {usage.output_tokens:,} out")
+        if usage.input_tokens:
+            parts.append(f"Cached: {usage.cache_read_tokens:,} ({usage.cache_read_tokens / usage.input_tokens:.0%})")
+        if self._usage_totals.estimated_cost is not None:
+            parts.append(f"~${self._usage_totals.estimated_cost:.6f}")
         # A run ends while the application may already be closing, and the last status update
         # must not fail on a widget that is no longer mounted.
         found = self.query("#status")
@@ -1734,13 +1739,12 @@ class AgentApp(App[None]):
 
     async def _replace_context(self, messages: list[Message]) -> None:
         """Create a fresh context and retain the conversation token counts."""
-        total_in, total_out = await self._chat_context.get_context_tokens()
+        rows = await self._chat_context.get_usage_by_model()
         # Compaction changes storage, but does not end the permission lifetime of this chat.
         self._chat_context_ = self._create_context()
         for msg in messages:
             await self._chat_context.append(msg)
-        if total_in or total_out:
-            await self._chat_context.set_context_tokens(total_in, total_out)
+        await self._chat_context.replace_usage(rows)
 
     def _should_compact(self) -> bool:
         if self._chat_model is None or self._last_input_tokens == 0:
@@ -2305,6 +2309,10 @@ class AgentApp(App[None]):
             await self._write_meta("[dim]Still initializing, please wait...[/]")
             return
         message.input.value = ""
+
+        if value == "/usage":
+            await self._write_meta(escape(format_usage(await self._chat_context.get_usage_by_model())))
+            return
 
         if value == "/permissions":
             self._show_permissions()

@@ -61,6 +61,7 @@ _convert_messages = convert_messages
 @dataclass(slots=True)
 class CodexTransport(CompletionTransport):
     display_name: ClassVar[str] = "ChatGPT (Codex)"
+    supports_cost_estimate: ClassVar[bool] = False
     env_vars: ClassVar[tuple[str, ...]] = ()
     supports_temperature: ClassVar[bool] = False
     supports_max_tokens: ClassVar[bool] = False

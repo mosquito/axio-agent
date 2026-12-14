@@ -173,6 +173,7 @@ class ChatGPTTransport:
     """
 
     display_name: ClassVar[str] = "ChatGPT"
+    supports_cost_estimate: ClassVar[bool] = False
     env_vars: ClassVar[tuple[str, ...]] = ()
     auto_select: ClassVar[bool] = False
     supports_temperature: ClassVar[bool] = False
