@@ -387,31 +387,49 @@ class Agent:
     async def run(self, user_message: str, context: ContextStore) -> str:
         return await self.run_stream(user_message, context).get_final_text()
 
-    async def _call_one(self, block: ToolUseBlock) -> ToolResultBlock:
-        """Run one call and shape whatever it returned, or the exception it raised, as a result."""
-        tool = self._find_tool(block.name)
-        if tool is None:
-            logger.warning("Unknown tool requested: %s", block.name)
-            return ToolResultBlock(tool_use_id=block.id, content=f"Unknown tool: {block.name}", is_error=True)
-        logger.debug("Tool %s (id=%s) args=%s", block.name, block.id, json.dumps(block.input)[:200])
-        try:
-            result = await tool(**block.input)
-        except Exception as exc:
-            logger.error("Tool %s raised %s: %s", block.name, type(exc).__name__, exc, exc_info=True)
-            return ToolResultBlock(tool_use_id=block.id, content=str(exc), is_error=True)
-        content: str | list[TextBlock | ImageBlock | AudioBlock | VideoBlock]
-        if isinstance(result, str):
-            content = result
-        elif isinstance(result, list) and all(isinstance(b, ContentBlock) for b in result):
-            content = result
-        else:
-            content = str(result)
-        return ToolResultBlock(tool_use_id=block.id, content=content)
-
     async def dispatch_tools(self, blocks: list[ToolUseBlock], iteration: int) -> list[ToolResultBlock]:
+        return await self._dispatch_tools(blocks, iteration, {}, None)
+
+    async def _dispatch_tools(
+        self,
+        blocks: list[ToolUseBlock],
+        iteration: int,
+        partial: dict[str, list[tuple[float, str, str]]],
+        output_queue: asyncio.Queue[ToolOutputDelta | None] | None,
+    ) -> list[ToolResultBlock]:
         logger.info("Dispatching %d tool(s): %r", len(blocks), blocks)
         runnable, deferred = await self._preflight_tools(blocks, iteration)
-        results = [*deferred, *await asyncio.gather(*[self._call_one(b) for b in runnable])]
+
+        async def run_one(block: ToolUseBlock) -> ToolResultBlock:
+            tool = self.get_tool(block.name)
+            if tool is None:
+                return ToolResultBlock(tool_use_id=block.id, content=f"Unknown tool: {block.name}", is_error=True)
+            logger.debug("Tool %s (id=%s) args=%s", block.name, block.id, json.dumps(block.input)[:200])
+            chunks: list[tuple[float, str, str]] | None = None
+            try:
+                if output_queue is None or not tool.supports_streaming:
+                    result = await tool(**block.input)
+                else:
+                    chunks = partial[block.id] = []
+                    started = time.monotonic()
+                    async for key, text in tool.call_streaming(**block.input):
+                        chunks.append((time.monotonic() - started, key, text))
+                        await output_queue.put(ToolOutputDelta(block.id, block.name, key, text))
+            except Exception as exc:
+                logger.error("Tool %s raised %s: %s", block.name, type(exc).__name__, exc, exc_info=True)
+                return ToolResultBlock(tool_use_id=block.id, content=str(exc), is_error=True)
+            if chunks is not None:
+                return ToolResultBlock(tool_use_id=block.id, content=tool.format_stream_result(chunks))
+            content: str | list[TextBlock | ImageBlock | AudioBlock | VideoBlock]
+            if isinstance(result, str):
+                content = result
+            elif isinstance(result, list) and all(isinstance(b, ContentBlock) for b in result):
+                content = result
+            else:
+                content = str(result)
+            return ToolResultBlock(tool_use_id=block.id, content=content)
+
+        results = [*deferred, *await asyncio.gather(*(run_one(block) for block in runnable))]
         error_count = sum(1 for r in results if r.is_error)
         logger.info("Tools complete: %d total, %d errors", len(results), error_count)
         return results
@@ -458,40 +476,6 @@ class Agent:
             ]
         return remaining, results
 
-    async def _dispatch_tools_streaming(
-        self,
-        blocks: list[ToolUseBlock],
-        iteration: int,
-        output_queue: asyncio.Queue[ToolOutputDelta | None],
-    ) -> list[ToolResultBlock]:
-        """Like dispatch_tools but pushes ToolOutputDelta events for streaming tools."""
-        logger.info("Dispatching %d tool(s) with streaming: %r", len(blocks), blocks)
-        runnable, deferred = await self._preflight_tools(blocks, iteration)
-
-        async def _run_one(block: ToolUseBlock) -> ToolResultBlock:
-            tool = self._find_tool(block.name)
-            if tool is None or not tool.supports_streaming:
-                return await self._call_one(block)
-            logger.debug("Tool %s (id=%s) args=%s", block.name, block.id, json.dumps(block.input)[:200])
-            chunks: list[tuple[float, str, str]] = []
-            started = time.monotonic()
-            try:
-                async for key, text in tool.call_streaming(**block.input):
-                    chunks.append((time.monotonic() - started, key, text))
-                    await output_queue.put(ToolOutputDelta(tool_use_id=block.id, name=block.name, key=key, delta=text))
-            except Exception as exc:
-                logger.error("Tool %s raised %s: %s", block.name, type(exc).__name__, exc, exc_info=True)
-                return ToolResultBlock(tool_use_id=block.id, content=str(exc), is_error=True)
-            return ToolResultBlock(tool_use_id=block.id, content=tool.format_stream_result(chunks))
-
-        results = [*deferred, *await asyncio.gather(*[_run_one(b) for b in runnable])]
-        error_count = sum(1 for r in results if r.is_error)
-        logger.info("Tools complete: %d total, %d errors", len(results), error_count)
-        return results
-
-    def _find_tool(self, name: str) -> Tool[Any] | None:
-        return self.get_tool(name)
-
     def get_tool(self, name: str) -> Tool[Any] | None:
         """Return the dispatchable tool, including its access declaration and guards.
 
@@ -505,9 +489,6 @@ class Agent:
             if tool.name == name:
                 return tool
         return None
-
-    async def _append(self, context: ContextStore, message: Message) -> None:
-        await context.append(message)
 
     @staticmethod
     def _accumulate_text(
@@ -666,7 +647,7 @@ class Agent:
         made: list[ToolResultBlock] = []
         for block in blocks:
             chunks = partial.get(block.id, [])
-            tool = self._find_tool(block.name)
+            tool = self.get_tool(block.name)
             if chunks and tool:
                 text = tool.format_stream_result(chunks) + "\n[interrupted by user]"
             elif chunks:
@@ -759,19 +740,19 @@ class Agent:
                 async for delta in deltas:
                     yield delta
         except asyncio.CancelledError:
-            await self._append(context, Message(role="assistant", content=list(turn.content)))
+            await context.append(Message(role="assistant", content=list(turn.content)))
             interrupted = self._interrupted_results(blocks, partial)
-            await self._append(context, Message(role="user", content=list(interrupted)))
+            await context.append(Message(role="user", content=list(interrupted)))
             raise
         results += _malformed_results(blocks, turn.malformed)
 
-        await self._append(context, Message(role="assistant", content=list(turn.content)))
+        await context.append(Message(role="assistant", content=list(turn.content)))
         answer: list[ContentBlock] = list(results)
         if getattr(self.transport, "nudge_on_media_tool_result", False) and _carries_media(results):
             # In the message the results are in: appended separately it made two user turns in
             # a row, which Anthropic refuses.
             answer.append(TextBlock(text=_MEDIA_NUDGE))
-        await self._append(context, Message(role="user", content=answer))
+        await context.append(Message(role="user", content=answer))
 
         for event in _result_events(results, {b.id: b for b in blocks}):
             yield event
@@ -791,7 +772,7 @@ class Agent:
         """
         if not runnable:
             return
-        if not any((t := self._find_tool(b.name)) is not None and t.supports_streaming for b in runnable):
+        if not any((t := self.get_tool(b.name)) is not None and t.supports_streaming for b in runnable):
             into += await self.dispatch_tools(runnable, iteration)
             return
 
@@ -799,18 +780,15 @@ class Agent:
 
         async def run() -> list[ToolResultBlock]:
             try:
-                return await self._dispatch_tools_streaming(runnable, iteration, queue)
+                return await self._dispatch_tools(runnable, iteration, partial, queue)
             finally:
                 # Put only after a normal return, a dispatch that raised left the loop below
                 # waiting on a queue nothing would fill again.
                 await queue.put(None)
 
         task = asyncio.create_task(run())
-        started: dict[str, float] = {}
         try:
             while (delta := await queue.get()) is not None:
-                at = started.setdefault(delta.tool_use_id, time.monotonic())
-                partial.setdefault(delta.tool_use_id, []).append((time.monotonic() - at, delta.key, delta.delta))
                 yield delta
             into += await task
         finally:
@@ -825,7 +803,7 @@ class Agent:
         total_usage = Usage(0, 0)
         session_end_emitted = False
         ts = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
-        await self._append(context, Message(role="user", content=[TextBlock(text=f"[{ts}] {user_message}")]))
+        await context.append(Message(role="user", content=[TextBlock(text=f"[{ts}] {user_message}")]))
 
         try:
             for iteration in range(1, self.max_iterations + 1):
@@ -891,7 +869,7 @@ class Agent:
                         )
                         partial = Usage(input_tokens=0, output_tokens=0)
                     total_usage = total_usage + partial
-                    await self._append(context, Message(role="assistant", content=list(content)))
+                    await context.append(Message(role="assistant", content=list(content)))
                     # Counted here as well: the message is stored either way, and a store that
                     # never counted it drifts further from the real context size every time,
                     # which is how autocompaction comes late.
@@ -923,9 +901,9 @@ class Agent:
                         yield event
                     continue
 
-                await self._append(context, Message(role="assistant", content=list(content)))
+                await context.append(Message(role="assistant", content=list(content)))
                 if refused:
-                    await self._append(context, Message(role="user", content=list(refused)))
+                    await context.append(Message(role="user", content=list(refused)))
                     # The transport already reported these calls as started, so a caller left with
                     # no result for them shows a call that never resolves.
                     for event in _result_events(refused, by_id):

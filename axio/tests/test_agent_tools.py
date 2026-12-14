@@ -342,6 +342,32 @@ class TestStreamingToolDispatch:
         assert results[0].content == "line1\nwarn\n"
         assert not results[0].is_error
 
+    async def test_cancelled_stream_keeps_each_chunk_once(self) -> None:
+        waiting = asyncio.Event()
+
+        async def stream() -> AsyncGenerator[tuple[str, str], None]:
+            yield "stdout", "first"
+            yield "stderr", "second"
+            waiting.set()
+            await asyncio.Event().wait()
+
+        async def handler() -> str:
+            raise AssertionError("Expected a streaming call")
+
+        handler.stream = stream  # type: ignore[attr-defined]
+        tool: Tool[object] = Tool(name="streamer", handler=handler)
+        agent = Agent(system="", tools=[tool], transport=StubTransport([make_tool_use_response("streamer", "c1", {})]))
+        context = MemoryContextStore()
+        async with asyncio.timeout(5):
+            task = asyncio.create_task(agent.run("go", context))
+            await waiting.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        result = (await context.get_history())[-1].content[0]
+        assert isinstance(result, ToolResultBlock) and result.is_error
+        assert result.content == "firstsecond\n[interrupted by user]"
+
     async def test_non_streaming_tool_no_output_deltas(self) -> None:
         """A normal tool (no .stream) produces no ToolOutputDelta events."""
         tool: Tool[object] = Tool(name="echo", description="echo", handler=_tracking)
@@ -413,11 +439,12 @@ class TestDispatchThatBreaksInsteadOfFinishing:
         tool: Tool[object] = Tool(name="streamer", description="streams", handler=streaming_handler)
 
         class _Broken(Agent):
-            async def _dispatch_tools_streaming(
+            async def _dispatch_tools(
                 self,
                 blocks: list[ToolUseBlock],
                 iteration: int,
-                output_queue: asyncio.Queue[Any],
+                partial: dict[str, list[tuple[float, str, str]]],
+                output_queue: asyncio.Queue[ToolOutputDelta | None] | None,
             ) -> list[ToolResultBlock]:
                 raise RuntimeError("the dispatch itself broke")
 
