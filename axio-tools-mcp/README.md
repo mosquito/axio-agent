@@ -16,8 +16,6 @@ Connect any MCP server to your axio agent. Tools exposed by MCP servers are disc
 - **Lifecycle management** - handles server startup, shutdown, and reconnection
 - **TUI integration** - ships a settings screen for managing MCP server configuration from within `axio-tui`
 
-This release uses the tested `aiohttp-tiny-mcp` 0.3 API.
-
 ## Installation
 
 ```bash
@@ -193,7 +191,7 @@ in use. A failed server does not remove tools from healthy servers.
 ## OAuth authorization
 
 HTTP entries can use `"oauth": {}` instead of an `Authorization` header. The
-`aiohttp-tiny-mcp~=0.5.8` client handles discovery, PKCE, registration, and refresh.
+`aiohttp-tiny-mcp~=0.11.0` client handles discovery, PKCE, registration, and refresh.
 Axio stores its credentials through the core credential store in
 `$XDG_CONFIG_HOME/axio/mcp.auth` (default `~/.config/axio/mcp.auth`). Token operations
 are coordinated across sessions and processes. Startup never opens a browser;
