@@ -7,11 +7,12 @@ import logging
 import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 from aiohttp import web
 from aiohttp.typedefs import Handler
-from aiohttp_tiny_mcp import ClientError, Registry
+from aiohttp_tiny_mcp import Client, ClientError, Registry
 from aiohttp_tiny_mcp.protocol.selection import AdapterSet
 from aiohttp_tiny_mcp.protocol.v2025_11_25 import Adapter2025_11_25
 from aiohttp_tiny_mcp.testing import serving
@@ -19,7 +20,7 @@ from pydantic import BaseModel
 
 from axio_tools_mcp.config import MCPServerConfig
 from axio_tools_mcp.handler import result_text
-from axio_tools_mcp.session import DEFAULT_PROTOCOL_VERSION, MCPSession
+from axio_tools_mcp.session import MCPSession
 
 SERVER_SCRIPT = str(Path(__file__).parent / "stdio_server.py")
 
@@ -80,7 +81,7 @@ async def test_stdio_round_trip(stdio_config: MCPServerConfig) -> None:
     await session.connect()
     try:
         assert session.is_connected
-        assert session.protocol_version == DEFAULT_PROTOCOL_VERSION
+        assert session.protocol_version == "2026-07-28"
         assert {tool.name for tool in await session.list_tools()} == {"echo", "token", "explode"}
         result = await session.call_tool("echo", {"message": "hi"})
         assert result.is_error is False
@@ -180,12 +181,32 @@ async def test_connect_follows_the_revision_the_server_requires(legacy_url: str)
         await session.close()
 
 
+@pytest.mark.parametrize("version", ["2024-11-05", "2025-03-26", "2025-06-18", "2026-07-28"])
+async def test_single_revision_server(version: str) -> None:
+    async with serving(http_registry(), adapters=AdapterSet([AdapterSet.default().by_version[version]])) as url:
+        session = MCPSession(MCPServerConfig(name="single", url=url))
+        await session.connect()
+        try:
+            assert session.protocol_version == version
+            assert await session.list_tools()
+        finally:
+            await session.close()
+
+
 async def test_pinned_revision_is_not_replaced(legacy_url: str) -> None:
     config = MCPServerConfig(name="legacy", url=legacy_url, protocol_version="2025-06-18")
     session = MCPSession(config)
     with pytest.raises(ClientError):
         await session.connect()
     assert not session.is_connected
+
+
+async def test_pinned_revision_rejects_a_different_reply(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(Client, "initialize", AsyncMock(return_value={"protocolVersion": "2025-11-25"}))
+    session = MCPSession(MCPServerConfig(name="remote", url="http://localhost", protocol_version="2025-06-18"))
+    with pytest.raises(ValueError, match="2025-11-25"):
+        await session.connect()
+    assert not session.is_connected and session.http is None
 
 
 async def test_unknown_revision_is_refused() -> None:

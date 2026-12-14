@@ -94,7 +94,9 @@ process can take up to five additional seconds before it is killed.
 
 The client is [aiohttp-tiny-mcp](https://github.com/mosquito/aiohttp-tiny-mcp), which speaks `2024-11-05`, `2025-03-26`, `2025-06-18`, `2025-11-25` and `2026-07-28`.
 
-The handshake starts on `2025-06-18`, because every current server answers it. A server that answers with another revision selects it, and a server that refuses and names what it supports gets a second handshake on the newest revision both sides speak. Set `protocol_version` on the server config to pin one revision; a pinned revision is never replaced.
+The client tries `server/discover` first. For older servers, it uses
+`initialize` to select a common revision. Set `protocol_version` to require
+one revision. The connection fails if the server refuses that revision.
 
 ## Tool naming
 

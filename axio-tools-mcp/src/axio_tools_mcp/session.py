@@ -6,18 +6,17 @@ import asyncio
 import logging
 import os
 from asyncio import Task
-from contextlib import AbstractAsyncContextManager, nullcontext
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, nullcontext
 from importlib.metadata import PackageNotFoundError, version
 from typing import Any
 
 import aiohttp
-from aiohttp_tiny_mcp import CallToolResult, Client, ClientError, StdioClient
+from aiohttp_tiny_mcp import CallToolResult, Client, StdioClient
 from aiohttp_tiny_mcp.client.base import BaseClient
 from aiohttp_tiny_mcp.protocol.adapter import Adapter
-from aiohttp_tiny_mcp.protocol.core import Operation
 from aiohttp_tiny_mcp.protocol.models import (
     Implementation,
-    ListResourceTemplatesResult,
     ReadResourceResult,
     ResourceDef,
     ResourceTemplateDef,
@@ -33,10 +32,6 @@ logger = logging.getLogger(__name__)
 
 ADAPTERS = AdapterSet.default()
 
-# The handshake starts on this revision because every current server answers it.
-# 2026-07-28 replaces `initialize` with `server/discover`, so it cannot open one.
-DEFAULT_PROTOCOL_VERSION = "2025-06-18"
-
 # One line holds one JSON-RPC message, and a tool result can be large.
 STDIO_LINE_LIMIT = 16 * 1024 * 1024
 
@@ -45,16 +40,6 @@ TERMINATE_TIMEOUT = 5.0
 
 # How long to wait for the standard error reader to drain a closed pipe.
 STDERR_DRAIN_TIMEOUT = 2.0
-
-
-def supported_version(error: ClientError) -> str | None:
-    """Return the newest revision a refusal names and this client also speaks."""
-    data = error.data if isinstance(error.data, dict) else {}
-    offered = data.get("supported")
-    if not isinstance(offered, list):
-        return None
-    known = sorted(v for v in offered if isinstance(v, str) and v in ADAPTERS.by_version)
-    return known[-1] if known else None
 
 
 def client_info() -> Implementation:
@@ -118,29 +103,20 @@ class MCPSession:
         """Connect to the MCP server and complete the handshake."""
         if self.client is not None:
             return
-        wanted = self.config.protocol_version or DEFAULT_PROTOCOL_VERSION
-        if wanted not in ADAPTERS.by_version:
-            raise ValueError(f"Unsupported MCP protocol version {wanted!r}")
+        version = self.config.protocol_version
+        if version is not None and version not in ADAPTERS.by_version:
+            raise ValueError(f"Unsupported MCP protocol version {version!r}")
         try:
             async with mcp_timeout(self.config.timeout, "Connection and handshake"):
-                try:
-                    await self.open(wanted)
-                except ClientError as error:
-                    # A server that speaks neither revision names the ones it does.
-                    second = None if self.config.protocol_version else supported_version(error)
-                    await self.close()
-                    if second is None:
-                        raise
-                    logger.info("MCP server %r refused %s and requires %s", self.config.name, wanted, second)
-                    await self.open(second)
+                await self.open(version)
         except BaseException:
             await self.close()
             raise
         logger.info("Connected to MCP server %r on %s", self.config.name, self.protocol_version)
 
-    async def open(self, protocol_version: str) -> None:
-        """Start the transport and complete the handshake on one revision."""
-        adapter = ADAPTERS.by_version[protocol_version]
+    async def open(self, protocol_version: str | None) -> None:
+        """Start the transport and negotiate the revision unless the caller set it."""
+        adapter = ADAPTERS.by_version[protocol_version] if protocol_version is not None else None
         if self.config.command is not None:
             self.client = await self.connect_stdio(adapter)
         elif self.config.url is not None:
@@ -151,7 +127,7 @@ class MCPSession:
             raise ValueError("No command or url configured")
         await self.handshake()
 
-    async def connect_stdio(self, adapter: Adapter) -> StdioClient:
+    async def connect_stdio(self, adapter: Adapter | None) -> StdioClient:
         """Start the server process and talk to its standard streams."""
         assert self.config.command is not None
         process = await asyncio.create_subprocess_exec(
@@ -171,7 +147,7 @@ class MCPSession:
         self.lock = asyncio.Lock()
         return StdioClient(process.stdout, process.stdin, adapter, client_info=client_info())
 
-    def connect_http(self, adapter: Adapter) -> Client:
+    def connect_http(self, adapter: Adapter | None) -> Client:
         """Open an HTTP session for the Streamable HTTP transport."""
         assert self.config.url is not None
         timeout = aiohttp.ClientTimeout(connect=self.config.timeout, sock_read=self.config.timeout)
@@ -189,6 +165,8 @@ class MCPSession:
         agreed = result.get("protocolVersion")
         if not isinstance(agreed, str) or agreed == self.client.adapter.version:
             return
+        if self.config.protocol_version is not None:
+            raise ValueError(f"MCP server selected {agreed!r}. Expected {self.config.protocol_version!r}.")
         adapter = ADAPTERS.by_version.get(agreed)
         if adapter is None:
             logger.warning(
@@ -223,23 +201,23 @@ class MCPSession:
             if text:
                 logger.warning("[mcp:%s] %s", self.config.name, text)
 
-    def exclusive(self) -> AbstractAsyncContextManager[Any]:
-        """Serialize requests on stdio; HTTP requests are independent."""
-        return self.lock if self.lock is not None else nullcontext()
+    @asynccontextmanager
+    async def exclusive(self) -> AsyncIterator[BaseClient]:
+        """Serialize requests on stdio. HTTP requests can run in parallel."""
+        async with self.lock if self.lock is not None else nullcontext():
+            if self.client is None:
+                raise RuntimeError("Not connected")
+            yield self.client
 
     async def list_tools(self) -> list[ToolDef]:
         """List available tools from the connected MCP server."""
-        if self.client is None:
-            raise RuntimeError("Not connected")
-        async with self.exclusive():
-            return await self.client.list_tools()
+        async with self.exclusive() as client:
+            return await client.list_tools()
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> CallToolResult:
         """Call a tool on the connected MCP server."""
-        if self.client is None:
-            raise RuntimeError("Not connected")
-        async with self.exclusive():
-            result = await self.client.call_tool(name, arguments)
+        async with self.exclusive() as client:
+            result = await client.call_tool(name, arguments)
         if not isinstance(result, CallToolResult):
             # The server asked a question, which an agent tool call cannot answer.
             raise RuntimeError(f"MCP tool {name!r} requires input this client cannot supply")
@@ -247,27 +225,18 @@ class MCPSession:
 
     async def list_resources(self) -> list[ResourceDef]:
         """List resources using the same connection and stdio lock as tools."""
-        if self.client is None:
-            raise RuntimeError("Not connected")
-        async with self.exclusive():
-            return await self.client.list_resources()
+        async with self.exclusive() as client:
+            return await client.list_resources()
 
     async def read_resource(self, uri: str) -> ReadResourceResult:
         """Read a resource from this server without resolving its URI locally."""
-        if self.client is None:
-            raise RuntimeError("Not connected")
-        async with self.exclusive():
-            return await self.client.read_resource(uri)
+        async with self.exclusive() as client:
+            return await client.read_resource(uri)
 
     async def list_resource_templates(self) -> list[ResourceTemplateDef]:
         """List every resource template using the connection's pagination and lock."""
-        if self.client is None:
-            raise RuntimeError("Not connected")
-        templates: list[ResourceTemplateDef] = []
-        async with self.exclusive():
-            async for page in self.client.pages(Operation.LIST_RESOURCE_TEMPLATES):
-                templates.extend(ListResourceTemplatesResult.model_validate(page).resource_templates)
-        return templates
+        async with self.exclusive() as client:
+            return await client.list_resource_templates()
 
     async def close(self) -> None:
         """Close the session and release resources."""
