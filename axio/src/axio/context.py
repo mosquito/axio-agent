@@ -12,7 +12,7 @@ from uuid import uuid4
 from .blocks import TextBlock
 from .messages import Message
 from .types import Usage
-from .usage import ModelUsage, UsageByModel, total_usage
+from .usage import ContextUsage, ModelUsage, UsageByModel, total_usage
 
 logger = logging.getLogger(__name__)
 
@@ -53,12 +53,19 @@ class ContextStore(ABC):
         messages = copy.deepcopy(await self.get_history())
         store = MemoryContextStore(messages)
         await store.replace_usage(await self.get_usage_by_model())
+        await store.set_context_usage(await self.get_context_usage())
         return store
 
     async def get_usage_by_model(self) -> UsageByModel:
         """Keep totals from stores that implement only the original token methods."""
         usage = Usage(*await self.get_context_tokens())
         return {("", ""): ModelUsage(usage)} if usage.total_tokens else {}
+
+    async def get_context_usage(self) -> ContextUsage:
+        return ContextUsage()
+
+    async def set_context_usage(self, state: ContextUsage) -> None:
+        """Store the latest context estimate if the backend supports it."""
 
     async def get_usage(self) -> Usage:
         return total_usage(await self.get_usage_by_model()).usage
@@ -160,6 +167,9 @@ class MemoryContextStore(UsageStore):
         self._session_id = uuid4().hex
         self._history: list[Message] = list(history or [])
         self._usage: UsageByModel = {}
+        self._context_usage = ContextUsage()
+        for message in self._history:
+            self._context_usage = self._context_usage.with_message(message)
 
     @property
     def session_id(self) -> str:
@@ -167,6 +177,7 @@ class MemoryContextStore(UsageStore):
 
     async def append(self, message: Message) -> None:
         self._history.append(message)
+        self._context_usage = self._context_usage.with_message(message)
 
     async def get_history(self) -> list[Message]:
         return list(self._history)
@@ -174,10 +185,18 @@ class MemoryContextStore(UsageStore):
     async def clear(self) -> None:
         self._history.clear()
         self._usage.clear()
+        self._context_usage = ContextUsage()
+
+    async def get_context_usage(self) -> ContextUsage:
+        return self._context_usage
+
+    async def set_context_usage(self, state: ContextUsage) -> None:
+        self._context_usage = state
 
     async def fork(self) -> MemoryContextStore:
         store = MemoryContextStore(copy.deepcopy(self._history))
         store._usage = self._usage.copy()
+        store._context_usage = self._context_usage
         return store
 
     async def get_usage_by_model(self) -> UsageByModel:

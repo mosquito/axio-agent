@@ -57,6 +57,7 @@ from .tool import Tool
 from .tool_access import Access
 from .transport import CompletionTransport
 from .types import StopReason, Usage
+from .usage import ContextUsage
 
 logger = logging.getLogger(__name__)
 
@@ -267,6 +268,7 @@ class _Turn:
     malformed: set[str] = field(default_factory=set)
     usage: Usage = Usage(0, 0)
     model: str | None = None
+    response_id: str | None = None
     #: None until the transport says why it stopped. Defaulted to end_turn, a stream that simply
     #: ended stored half an answer as a whole one.
     stop_reason: StopReason | None = None
@@ -663,13 +665,25 @@ class Agent:
         transport = self.transport
         provider = getattr(transport, "name", None) or type(transport).__name__
         spec = getattr(transport, "model", None)
-        model = turn.model or getattr(spec, "id", None) or ""
-        if model and model != getattr(spec, "id", None):
+        requested = getattr(spec, "id", None)
+        model = turn.model or requested or ""
+        if model and model != requested:
             registry = getattr(transport, "models", None)
             spec = registry.get(model) if isinstance(registry, Mapping) else None
         cost = None
         if isinstance(spec, ModelSpec) and getattr(transport, "supports_cost_estimate", True):
             cost = spec.estimate_cost(usage)
+        if usage.total_tokens:
+            await context.set_context_usage(
+                ContextUsage(
+                    last_usage=usage,
+                    provider=provider,
+                    model=model,
+                    requested_model=requested,
+                    response_id=turn.response_id,
+                    context_window=spec.usable_context_window if isinstance(spec, ModelSpec) else None,
+                )
+            )
         await context.add_usage(usage, provider=provider, model=model, cost=cost)
 
     async def _consume(
@@ -681,7 +695,8 @@ class Agent:
             async for event in stream:
                 yield event
                 match event:
-                    case IterationStart(model=model):
+                    case IterationStart(model=model, id=response_id):
+                        turn.response_id = response_id
                         turn.model = model
                     case TextDelta(index=at, delta=delta):
                         if at != turn.text_at:

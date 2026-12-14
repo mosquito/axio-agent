@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, patch
 import aiohttp
 import pytest
 from aiohttp import web
+from axio import Agent, MemoryContextStore
 from axio.blocks import ImageBlock, TextBlock, ToolResultBlock, ToolUseBlock
 from axio.events import (
     IterationEnd,
@@ -843,3 +844,19 @@ async def test_failed_stream_preserves_structured_error(
     assert len(server.received_payloads) == 1
     assert raised.value.body == body and raised.value.status == 200
     assert raised.value.code == "subscription_sharing_usage_unavailable"
+
+
+async def test_last_request_is_separate_from_session_totals(
+    fake_server: tuple[FakeCodexServer, str], transport: CodexTransport
+) -> None:
+    server, _ = fake_server
+    context = MemoryContextStore()
+    agent = Agent(system="", transport=transport)
+    for _ in range(2):
+        server.responses.append(_text_response_sse("ok"))
+        assert await agent.run("hello", context) == "ok"
+    state = await context.get_context_usage()
+    assert state.last_usage == Usage(10, 5)
+    assert state.requested_model == transport.model.id
+    assert state.used_tokens == 15
+    assert await context.get_usage() == Usage(20, 10)

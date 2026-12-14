@@ -1358,3 +1358,23 @@ class TestABlockedAnswerSaysSo:
         made = self._events({"candidates": [{"content": {"parts": [{"text": "hi"}]}, "finishReason": "STOP"}]})
 
         assert not [e for e in made if isinstance(e, Refusal)]
+
+
+async def test_context_includes_cached_prompt_and_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    chunk = {
+        "candidates": [{"content": {"parts": [{"text": "hi"}]}, "finishReason": "STOP"}],
+        "usageMetadata": {
+            "promptTokenCount": 30,
+            "cachedContentTokenCount": 20,
+            "candidatesTokenCount": 2,
+            "totalTokenCount": 32,
+        },
+    }
+    context = MemoryContextStore()
+    async with _serving(monkeypatch, chunk), aiohttp.ClientSession() as session:
+        transport = GoogleTransport(api_key="test-key", session=session, max_retries=1)
+        await Agent(system="", transport=transport).run("hi", context)
+    state = await context.get_context_usage()
+    assert state.used_tokens == 32
+    assert state.last_usage is not None and state.last_usage.cache_read_tokens == 20
+    assert state.context_window == transport.model.usable_context_window

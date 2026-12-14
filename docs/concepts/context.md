@@ -325,6 +325,19 @@ Use `get_usage()` for session totals. Use `get_usage_by_model()` to group
 requests by transport name and the model that served each request.
 Each value contains the full `Usage` and an optional USD estimate.
 
+Use `await store.get_context_usage()` to read the current `ContextUsage`.
+The last reported request includes its response ID, provider, requested
+model, actual model and usable window when available. `used_tokens` includes
+the last input and output and an estimate for new text, including tool
+results. Cache reads already count as input. The estimate uses one token
+per four characters and excludes new media. The next provider report
+replaces this estimate. `remaining_tokens` is unknown without a window.
+
+Memory and SQLite stores retain this state on a fork. SQLite also restores
+it when you reopen the session. Old databases have no last request.
+Compaction starts a new estimate from the replacement messages. The
+summary request contributes to session totals only.
+
 <!-- name: test_session_cache_usage -->
 ```python
 import asyncio
@@ -452,7 +465,7 @@ async def main():
         MemoryContextStore(),
         transport,  # same transport as the agent
         keep_recent=6,  # keep this many messages verbatim
-        threshold=0.75,  # compact at 75 % of context_window (default)
+        threshold=0.75,  # Override the model limit with 75% of the usable window.
     )
     result = await agent.run("Build a rate limiter", store)
 
@@ -460,9 +473,10 @@ async def main():
 asyncio.run(main())
 ```
 
-The threshold is read from `transport.model.context_window` via duck typing.
-It falls back to 128 000 if the transport has no `model` attribute. Pass
-`max_tokens` explicitly to override:
+The TUI and the store use `model.compact_at`. The default is 75% of the
+usable window when the model gives no limit. The store uses a window of
+128,000 tokens if the transport has no model. An explicit `threshold`
+overrides the model limit. An explicit `max_tokens` overrides both.
 
 <!-- name: test_auto_compact_explicit_max_tokens -->
 ```python
@@ -488,7 +502,8 @@ threshold and `keep_recent` settings.
    because every transport normalises it to an inclusive total (see
    {doc}`models`). Read as the provider reports it, a cache-heavy Anthropic
    turn would look tiny. Compaction would then never fire.
-2. If `input_tokens > max_tokens`, `_do_compact()` fires.
+2. The store checks the last input and output against the limit. It also
+   checks the estimate after new user messages and tool results.
 3. `_do_compact()` takes a snapshot in memory for `compact_context`.
 4. After the (async) summarization agent returns, the live store is cleared
    and repopulated with the compacted messages. Session totals include the summary request.

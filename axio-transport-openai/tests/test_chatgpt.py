@@ -115,6 +115,11 @@ def api_entry(slug: str) -> dict[str, Any]:
         "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}],
         "context_window": 500_000,
         "max_context_window": 872_000,
+        "effective_context_window_percent": 90,
+        "auto_compact_token_limit": 320_000,
+        "default_reasoning_level": "low",
+        "service_tiers": [{"id": "priority"}],
+        "truncation_policy": {"mode": "tokens", "limit": 10000},
     }
 
 
@@ -337,6 +342,10 @@ async def test_two_turn_agent_replays_tools_reasoning_and_history(transport: Cha
     agent = Agent(system="system", transport=transport, tools=[tool()])
     assert await agent.run("first", context) == "finished"
     assert await agent.run("second", context) == "follow-up"
+    state = await context.get_context_usage()
+    assert state.used_tokens == 25
+    assert (state.model, state.response_id) == ("served-model", "resp-test")
+    assert (await context.get_usage_by_model())[transport.name, state.model].estimated_cost is None
     assert len(server.payloads) == 3 and len(server.model_requests) == 1
     first, second, third = server.payloads
     assert first["input"][0] == second["input"][0] == third["input"][0]
@@ -362,7 +371,16 @@ async def test_current_model_catalog_preserves_agent_tool_declarations(
     model = transport.model
     assert model is not None
     assert model.context_window == (500_000 if with_metadata else ModelSpec(model_id).context_window)
+    if with_metadata:
+        assert model.usable_context_window == 450_000
+        assert model.compact_at == 320_000
+        assert model.supported_reasoning_levels == ("low", "high")
+        assert model.default_reasoning_level == "low"
+        assert model.service_tiers == ("priority",)
+        assert model.truncation_policy and model.truncation_policy.limit == 10000
+        assert ModelSpec.from_dict(model.to_dict()).truncation_policy == model.truncation_policy
     assert model.max_output_tokens == ModelSpec(model_id).max_output_tokens
+    assert model.input_cost is not None and model.output_cost is not None
     assert math.isnan(model.input_cost) and math.isnan(model.output_cost)
     agent = Agent(system="Use the provided tool.", transport=transport, tools=[tool()])
     assert await agent.run("echo result", MemoryContextStore()) == "finished"

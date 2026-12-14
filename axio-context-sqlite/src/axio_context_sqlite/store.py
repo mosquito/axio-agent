@@ -6,7 +6,7 @@ import asyncio
 import base64
 import gzip
 import json
-from dataclasses import astuple
+from dataclasses import asdict, astuple
 from pathlib import Path
 from uuid import uuid4
 
@@ -14,7 +14,7 @@ import aiosqlite
 from axio.context import SessionInfo, UsageStore
 from axio.messages import Message
 from axio.types import Usage
-from axio.usage import ModelUsage, UsageByModel
+from axio.usage import ContextUsage, ModelUsage, UsageByModel
 
 # Compress content payloads above this size (bytes of UTF-8 JSON).
 COMPRESS_THRESHOLD = 512
@@ -77,13 +77,21 @@ async def connect(db_path: str | Path) -> aiosqlite.Connection:
             "reasoning_tokens INTEGER NOT NULL, "
             "estimated_cost REAL, PRIMARY KEY(session_id, project, provider, model))"
         )
+        async with conn.execute("PRAGMA table_info(axio_context_usage)") as cursor:
+            if "partial_cost" not in {row[1] for row in await cursor.fetchall()}:
+                await conn.execute("ALTER TABLE axio_context_usage ADD COLUMN partial_cost REAL NOT NULL DEFAULT 0")
+        await conn.execute(
+            "CREATE TABLE IF NOT EXISTS axio_context_state ("
+            "session_id TEXT NOT NULL, project TEXT NOT NULL, state TEXT, pending INTEGER NOT NULL, "
+            "PRIMARY KEY(session_id, project))"
+        )
         query = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='axio_context_tokens'"
         async with conn.execute(query) as cur:
             legacy = await cur.fetchone()
         if legacy:
             await conn.execute(
                 "INSERT INTO axio_context_usage "
-                "SELECT session_id, project, '', '', input_tokens, output_tokens, 0, 0, 0, NULL "
+                "SELECT session_id, project, '', '', input_tokens, output_tokens, 0, 0, 0, NULL, 0 "
                 "FROM axio_context_tokens"
             )
             await conn.execute("DROP TABLE axio_context_tokens")
@@ -138,6 +146,37 @@ class SQLiteContextStore(UsageStore):
             "VALUES (?, ?, (SELECT COUNT(*) FROM axio_context_messages WHERE session_id = ?), ?, compress_payload(?))",
             (self._session_id, self._project, self._session_id, message.role, content_json),
         )
+        pending = ContextUsage().with_message(message).estimated_tokens
+        if pending:
+            await self._conn.execute(
+                "INSERT INTO axio_context_state VALUES (?, ?, NULL, ?) "
+                "ON CONFLICT(session_id, project) DO UPDATE SET pending = pending + excluded.pending "
+                "WHERE state IS NULL OR ? != 'assistant'",
+                (self._session_id, self._project, pending, message.role),
+            )
+        await self._conn.commit()
+
+    async def get_context_usage(self) -> ContextUsage:
+        async with self._conn.execute(
+            "SELECT state, pending FROM axio_context_state WHERE session_id = ? AND project = ?",
+            (self._session_id, self._project),
+        ) as cursor:
+            row = await cursor.fetchone()
+        if row is None:
+            return ContextUsage()
+        if row[0] is None:
+            return ContextUsage(estimated_tokens=row[1])
+        data = json.loads(row[0])
+        data["estimated_tokens"] += row[1]
+        if data["last_usage"] is not None:
+            data["last_usage"] = Usage(**data["last_usage"])
+        return ContextUsage(**data)
+
+    async def set_context_usage(self, state: ContextUsage) -> None:
+        await self._conn.execute(
+            "INSERT OR REPLACE INTO axio_context_state VALUES (?, ?, ?, 0)",
+            (self._session_id, self._project, json.dumps(asdict(state))),
+        )
         await self._conn.commit()
 
     async def get_history(self) -> list[Message]:
@@ -150,6 +189,9 @@ class SQLiteContextStore(UsageStore):
         return [Message.from_dict({"role": role, "content": json.loads(content)}) for role, content in rows]
 
     async def clear(self) -> None:
+        await self._conn.execute(
+            "DELETE FROM axio_context_state WHERE session_id = ? AND project = ?", (self._session_id, self._project)
+        )
         await self._conn.execute("DELETE FROM axio_context_messages WHERE session_id = ?", (self._session_id,))
         await self._conn.execute(
             "DELETE FROM axio_context_usage WHERE session_id = ? AND project = ?",
@@ -160,6 +202,11 @@ class SQLiteContextStore(UsageStore):
     async def fork(self) -> SQLiteContextStore:
         new_id = uuid4().hex
         await self._conn.execute(
+            "INSERT INTO axio_context_state SELECT ?, project, state, pending FROM axio_context_state "
+            "WHERE session_id = ? AND project = ?",
+            (new_id, self._session_id, self._project),
+        )
+        await self._conn.execute(
             "INSERT INTO axio_context_messages (session_id, project, position, role, content)"
             "SELECT ?, project, position, role, content FROM axio_context_messages WHERE session_id = ?",
             (new_id, self._session_id),
@@ -167,7 +214,7 @@ class SQLiteContextStore(UsageStore):
         await self._conn.execute(
             "INSERT INTO axio_context_usage "
             "SELECT ?, project, provider, model, input_tokens, output_tokens, cache_read_tokens, "
-            "cache_write_tokens, reasoning_tokens, estimated_cost FROM axio_context_usage "
+            "cache_write_tokens, reasoning_tokens, estimated_cost, partial_cost FROM axio_context_usage "
             "WHERE session_id = ? AND project = ?",
             (new_id, self._session_id, self._project),
         )
@@ -179,10 +226,10 @@ class SQLiteContextStore(UsageStore):
             "DELETE FROM axio_context_usage WHERE session_id = ? AND project = ?", (self._session_id, self._project)
         )
         await self._conn.executemany(
-            "INSERT INTO axio_context_usage VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO axio_context_usage VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [
-                (self._session_id, self._project, provider, model, *astuple(row.usage), row.estimated_cost)
-                for (provider, model), row in rows.items()
+                (self.session_id, self._project, *key, *astuple(row.usage), row.estimated_cost, row.partial_cost)
+                for key, row in rows.items()
             ],
         )
         await self._conn.commit()
@@ -191,30 +238,35 @@ class SQLiteContextStore(UsageStore):
         if not usage.total_tokens:
             return
         await self._conn.execute(
-            "INSERT INTO axio_context_usage VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "INSERT INTO axio_context_usage VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(session_id, project, provider, model) DO UPDATE SET "
             "input_tokens = input_tokens + excluded.input_tokens, "
             "output_tokens = output_tokens + excluded.output_tokens, "
             "cache_read_tokens = cache_read_tokens + excluded.cache_read_tokens, "
             "cache_write_tokens = cache_write_tokens + excluded.cache_write_tokens, "
             "reasoning_tokens = reasoning_tokens + excluded.reasoning_tokens, "
+            "partial_cost = CASE WHEN estimated_cost IS NULL OR excluded.estimated_cost IS NULL "
+            "THEN COALESCE(estimated_cost, partial_cost) + COALESCE(excluded.estimated_cost, 0) ELSE 0 END, "
             "estimated_cost = estimated_cost + excluded.estimated_cost",
-            (self._session_id, self._project, provider, model, *astuple(usage), cost),
+            (self._session_id, self._project, provider, model, *astuple(usage), cost, 0),
         )
         await self._conn.commit()
 
     async def get_usage_by_model(self) -> UsageByModel:
         async with self._conn.execute(
             "SELECT provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, "
-            "reasoning_tokens, estimated_cost FROM axio_context_usage WHERE session_id = ? AND project = ?",
+            "reasoning_tokens, estimated_cost, partial_cost FROM axio_context_usage "
+            "WHERE session_id = ? AND project = ?",
             (self._session_id, self._project),
         ) as cursor:
             rows = await cursor.fetchall()
         return {
             (provider, model): ModelUsage(
-                Usage(inp, out, cache_read_tokens=read, cache_write_tokens=written, reasoning_tokens=reasoning), cost
+                Usage(inp, out, cache_read_tokens=read, cache_write_tokens=written, reasoning_tokens=reasoning),
+                cost,
+                partial,
             )
-            for provider, model, inp, out, read, written, reasoning, cost in rows
+            for provider, model, inp, out, read, written, reasoning, cost, partial in rows
         }
 
     async def close(self) -> None:

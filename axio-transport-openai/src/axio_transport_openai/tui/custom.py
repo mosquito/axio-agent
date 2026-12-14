@@ -6,6 +6,7 @@ import asyncio as _asyncio
 import json
 import logging
 import math
+from dataclasses import replace
 from pathlib import Path
 
 import aiohttp
@@ -70,9 +71,9 @@ class ModelEditScreen(ModalScreen["ModelSpec | _DeleteSentinel | None"]):
             caps_str = ", ".join(c.value for c in m.capabilities) if m else "text, tool_use"
             yield Input(value=caps_str, id="me-caps")
             yield Static("Input cost ($/1M tokens, 0 for free):")
-            yield Input(value=str(m.input_cost) if m else "0", id="me-incost")
+            yield Input(value=str(m.input_cost) if m and m.input_cost is not None else "", id="me-incost")
             yield Static("Output cost ($/1M tokens, 0 for free):")
-            yield Input(value=str(m.output_cost) if m else "0", id="me-outcost")
+            yield Input(value=str(m.output_cost) if m and m.output_cost is not None else "", id="me-outcost")
             yield Static("Cache read cost ($/1M tokens, blank for unknown)")
             yield Input(value=str(m.cache_read_cost) if m and m.cache_read_cost is not None else "", id="me-read")
             yield Static("Cache write cost ($/1M tokens, blank for unknown)")
@@ -105,8 +106,10 @@ class ModelEditScreen(ModalScreen["ModelSpec | _DeleteSentinel | None"]):
         try:
             ctx = int(self.query_one("#me-ctx", Input).value.strip())
             out = int(self.query_one("#me-out", Input).value.strip())
-            in_cost = float(self.query_one("#me-incost", Input).value.strip() or "0")
-            out_cost = float(self.query_one("#me-outcost", Input).value.strip() or "0")
+            inp = self.query_one("#me-incost", Input).value.strip()
+            outp = self.query_one("#me-outcost", Input).value.strip()
+            in_cost = float(inp) if inp else None
+            out_cost = float(outp) if outp else None
             read = self.query_one("#me-read", Input).value.strip()
             write = self.query_one("#me-write", Input).value.strip()
             read_cost = float(read) if read else None
@@ -120,7 +123,8 @@ class ModelEditScreen(ModalScreen["ModelSpec | _DeleteSentinel | None"]):
         raw_caps = self.query_one("#me-caps", Input).value
         caps = frozenset(Capability(c.strip()) for c in raw_caps.split(",") if c.strip() in Capability.__members__)
         self.dismiss(
-            ModelSpec(
+            replace(
+                self._editing or ModelSpec(model_id),
                 id=model_id,
                 context_window=ctx,
                 max_output_tokens=out,

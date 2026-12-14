@@ -5,7 +5,7 @@ from pathlib import Path
 
 import aiosqlite
 import pytest
-from axio import Message, Usage
+from axio import ContextUsage, Message, TextBlock, Usage
 
 from axio_context_sqlite import SQLiteContextStore, connect
 
@@ -52,7 +52,41 @@ async def test_usage_survives_reopen_fork_and_clear(tmp_path: Path) -> None:
         assert await store.get_context_tokens() == (160, 80)
         await store.add_usage(counts, provider="x", model="a")
         assert (await store.list_sessions())[0].estimated_cost is None
+        await store.add_usage(counts, provider="x", model="a", cost=0.03)
+        rows = await store.get_usage_by_model()
+        assert rows["x", "a"].partial_cost == pytest.approx(0.06)
+        await store.replace_usage(rows)
+        assert await store.get_usage_by_model() == rows
         await store.set_usage(counts)
         assert await store.get_usage() == counts
+    finally:
+        await conn.close()
+
+
+async def test_restore_context_after_an_unreported_message(tmp_path: Path) -> None:
+    path = tmp_path / "context.db"
+    conn = await connect(path)
+    try:
+        store = SQLiteContextStore(conn, "s", "p")
+        await store.set_context_usage(
+            ContextUsage(Usage(100, 8, cache_read_tokens=60), model="a", context_window=200, response_id="r")
+        )
+        await store.append(Message("assistant", [TextBlock("already counted")]))
+        await store.append(Message("user", [TextBlock("12345678")]))
+    finally:
+        await conn.close()
+    conn = await connect(path)
+    try:
+        store = SQLiteContextStore(conn, "s", "p")
+        state = await store.get_context_usage()
+        assert state.used_tokens == 110 and state.remaining_tokens == 90
+        assert state.response_id == "r" and state.model == "a"
+        assert state.last_usage and state.last_usage.cache_read_tokens == 60
+        assert await SQLiteContextStore(conn, "s", "other").get_context_usage() == ContextUsage()
+        child = await store.fork()
+        assert await child.get_context_usage() == state
+        await child.clear()
+        assert await child.get_context_usage() == ContextUsage()
+        assert await store.get_context_usage() == state
     finally:
         await conn.close()

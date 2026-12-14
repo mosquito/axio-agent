@@ -1099,7 +1099,7 @@ async def main() -> None:
                         prompt_task = None
                     continue
                 if lowered == "/usage":
-                    print(format_usage(await ctx.get_usage_by_model()))
+                    print(format_usage(await ctx.get_usage_by_model(), await ctx.get_context_usage()))
                     continue
                 if lowered == "/help":
                     tool_list = (

@@ -1308,19 +1308,7 @@ class GoogleTransport(CompletionTransport, ImageGenTransport, VideoGenTransport,
         d: dict[str, Any] = {
             "name": self.name,
             "api_key": self.api_key,
-            "models": [
-                {
-                    "id": m.id,
-                    "context_window": m.context_window,
-                    "max_output_tokens": m.max_output_tokens,
-                    "capabilities": sorted(c.value for c in m.capabilities),
-                    "input_cost": m.input_cost,
-                    "output_cost": m.output_cost,
-                    "cache_read_cost": m.cache_read_cost,
-                    "cache_write_cost": m.cache_write_cost,
-                }
-                for m in self.models.values()
-            ],
+            "models": [m.to_dict() for m in self.models.values()],
         }
         if self.vertexai:
             d["vertexai"] = True
@@ -1350,23 +1338,7 @@ class GoogleTransport(CompletionTransport, ImageGenTransport, VideoGenTransport,
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> GoogleTransport:
-        models = ModelRegistry(
-            [
-                ModelSpec(
-                    id=str(m["id"]),
-                    context_window=int(m.get("context_window", 1_048_576)),
-                    max_output_tokens=int(m.get("max_output_tokens", 8_192)),
-                    capabilities=frozenset(
-                        Capability(c) for c in m.get("capabilities", []) if c in Capability.__members__
-                    ),
-                    input_cost=float(m.get("input_cost", 0.0)),
-                    output_cost=float(m.get("output_cost", 0.0)),
-                    cache_read_cost=float(m["cache_read_cost"]) if m.get("cache_read_cost") is not None else None,
-                    cache_write_cost=float(m["cache_write_cost"]) if m.get("cache_write_cost") is not None else None,
-                )
-                for m in data.get("models", [])
-            ]
-        )
+        models = ModelRegistry(ModelSpec.from_dict(m, window=1_048_576, output=8_192) for m in data.get("models", []))
         return cls(
             name=str(data.get("name", "")),
             api_key=str(data.get("api_key", "")),

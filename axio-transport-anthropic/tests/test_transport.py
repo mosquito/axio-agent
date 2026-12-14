@@ -1039,3 +1039,19 @@ class TestASavedAnthropicSessionResumesAsItWasSaved:
         saved["max_retries"] = "soon"
 
         assert AnthropicTransport.from_dict(saved).max_retries == AnthropicTransport().max_retries
+
+
+async def test_last_request_is_separate_from_session_totals(
+    fake_server: tuple[FakeAnthropicServer, str], transport: AnthropicTransport
+) -> None:
+    server, _ = fake_server
+    context = MemoryContextStore()
+    agent = Agent(system="", transport=transport)
+    for _ in range(2):
+        server.responses.append(_text_sse("ok"))
+        assert await agent.run("hello", context) == "ok"
+    state = await context.get_context_usage()
+    assert state.last_usage == Usage(10, 5)
+    assert state.requested_model == transport.model.id
+    assert state.used_tokens == 15
+    assert await context.get_usage() == Usage(20, 10)

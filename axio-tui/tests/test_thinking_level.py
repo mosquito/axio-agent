@@ -8,6 +8,7 @@ from typing import Any, ClassVar
 import pytest
 from axio.models import ModelSpec
 from axio.types import Usage
+from axio.usage import ContextUsage
 from textual.widgets import Input, Static
 
 from axio_tui.app import AgentApp, ModelRole
@@ -191,7 +192,13 @@ class TestTheApplication:
         async with app.run_test() as pilot:
             await asyncio.wait_for(app.ready.wait(), 5)
             await app._chat_context.add_usage(Usage(100, 2, cache_read_tokens=75), model="demo", cost=0.01)
+            app._chat_model = ModelSpec("demo", context_window=200, auto_compact_token_limit=101)
+            await app._chat_context.set_context_usage(ContextUsage(last_usage=Usage(100, 2)))
+            await app._refresh_token_totals()
+            assert app._should_compact()
+            assert "~102 / 200" in str(app.query_one("#status", Static).render())
             await app._replace_context([])
+            assert not app._should_compact()
             await app._refresh_token_totals()
             assert "75 (75%)" in str(app.query_one("#status", Static).render())
             app.query_one("#input", Input).value = "/usage"

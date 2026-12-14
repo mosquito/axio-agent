@@ -12,7 +12,7 @@ A frozen dataclass describing a single model:
 <!-- name: test_model_spec -->
 ```python
 from dataclasses import dataclass, field
-from axio.models import Capability
+from axio.models import Capability, TruncationPolicy
 
 
 @dataclass(frozen=True, slots=True)
@@ -21,14 +21,34 @@ class ModelSpec:
     capabilities: frozenset[Capability] = frozenset()
     max_output_tokens: int = 8192
     context_window: int = 128000
-    input_cost: float = 0.0
-    output_cost: float = 0.0
+    input_cost: float | None = None
+    output_cost: float | None = None
     cache_read_cost: float | None = field(default=None, kw_only=True)
     cache_write_cost: float | None = field(default=None, kw_only=True)
+    max_context_window: int | None = field(default=None, kw_only=True)
+    effective_context_window_percent: int = field(default=100, kw_only=True)
+    auto_compact_token_limit: int | None = field(default=None, kw_only=True)
+    supported_reasoning_levels: tuple[str, ...] | None = field(default=None, kw_only=True)
+    default_reasoning_level: str | None = field(default=None, kw_only=True)
+    service_tiers: tuple[str, ...] = field(default=(), kw_only=True)
+    default_service_tier: str | None = field(default=None, kw_only=True)
+    truncation_policy: TruncationPolicy | None = field(default=None, kw_only=True)
 ```
 
 Rates are in USD per million tokens. A zero rate means free.
-An unknown cache rate has the value `None`.
+A missing rate defaults to `None`. To specify a free model, set its rates to
+zero. Existing configurations with explicit zeros keep their values.
+`by_cost()` puts unknown rates last in both directions.
+
+`context_window` is the active limit. A model can also specify a larger
+`max_context_window`. The usable window is the active limit multiplied by
+`effective_context_window_percent` and divided by 100. The `compact_at`
+property caps the compaction limit at this usable window.
+
+The ChatGPT catalog can supply reasoning levels, service tier IDs and a
+tool result limit in tokens or bytes. The transport uses the levels to
+validate reasoning requests. The tier and truncation policy are metadata.
+Axio does not select a paid tier or truncate tool results from these fields.
 
 ## Capability
 
@@ -231,7 +251,9 @@ See the [OpenAI](https://developers.openai.com/api/docs/pricing/),
 
 Use `/usage` in the REPL or TUI to see a breakdown for the current session.
 The cache hit rate is the share of all input tokens read from cache.
-The report omits the total cost if any model has an unknown cost.
+If a rate is missing, `estimated_cost` is `None`. The report shows the
+known subtotal as a partial estimate if it is positive. The subtotal is
+available as `partial_cost`.
 
 A zero slice means the provider billed none of it, or reported no breakdown at
 all. Axio cannot tell those apart and does not pretend to.

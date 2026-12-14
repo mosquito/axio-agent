@@ -55,7 +55,7 @@ from axio.tool import Tool
 from axio.tool_args import ToolArgStream
 from axio.transport import TransportAuth
 from axio.types import INCOMPLETE
-from axio.usage import format_usage, total_usage
+from axio.usage import ContextUsage, format_usage, total_usage
 from pygments.token import Token  # type: ignore[import-untyped]
 from rich.markup import escape
 from rich.text import Text
@@ -537,7 +537,7 @@ class AgentApp(App[None]):
         self._md_stream: MarkdownStream | None = None
         self._declined = False
         self._thinking: ThinkingWidget | None = None
-        self._last_input_tokens = 0
+        self._context_usage = ContextUsage()
         #: Context token totals, read on a timer. The event stream must not wait for the store.
         self._usage_totals = total_usage({})
         self._chat_model: ModelSpec | None = None
@@ -1023,12 +1023,14 @@ class AgentApp(App[None]):
             return
         try:
             totals = total_usage(await self._chat_context.get_usage_by_model())
+            state = await self._chat_context.get_context_usage()
         except Exception:
             logger.debug("Context token totals unavailable", exc_info=True)
             return
-        if totals == self._usage_totals:
+        if totals == self._usage_totals and state == self._context_usage:
             return
         self._usage_totals = totals
+        self._context_usage = state
         await self._update_status()
 
     async def _update_status(self) -> None:
@@ -1048,15 +1050,15 @@ class AgentApp(App[None]):
         account = self._account_label()
         if account:
             parts.append(f"[@click=show_accounts]Account: {account}[/]")
-        if self._chat_model is not None and self._last_input_tokens > 0:
-            ctx_win = self._chat_model.context_window
-            pct = self._last_input_tokens * 100 // ctx_win
-            parts.append(f"Context: {self._last_input_tokens:,} / {ctx_win:,} ({pct}%)")
+        used = self._context_usage.used_tokens
+        window = self._chat_model.usable_context_window if self._chat_model else self._context_usage.context_window
+        if used and window:
+            parts.append(f"Context: ~{used:,} / {window:,} ({used * 100 // window}%)")
         parts.append(f"Tokens: {usage.input_tokens:,} in / {usage.output_tokens:,} out")
         if usage.input_tokens:
             parts.append(f"Cached: {usage.cache_read_tokens:,} ({usage.cache_read_tokens / usage.input_tokens:.0%})")
-        if self._usage_totals.estimated_cost is not None:
-            parts.append(f"~${self._usage_totals.estimated_cost:.6f}")
+        if self._usage_totals.cost_label:
+            parts.append(self._usage_totals.cost_label)
         # A run ends while the application may already be closing, and the last status update
         # must not fail on a widget that is no longer mounted.
         found = self.query("#status")
@@ -1660,7 +1662,7 @@ class AgentApp(App[None]):
             self.notify("Stop the active run before starting a new chat.")
             return
         self._chat_context = self._create_context()
-        self._last_input_tokens = 0
+        await self._refresh_token_totals()
         await self.action_clear_log()
         await self._write_meta("[dim]--- New session ---[/]")
 
@@ -1688,8 +1690,7 @@ class AgentApp(App[None]):
         if self._context_backend is None:
             return
         self._chat_context = self._create_context(info.session_id)
-        self._last_input_tokens = 0
-        await self._update_status()
+        await self._refresh_token_totals()
         await self.action_clear_log()
         await self._write_meta(f"[dim]--- Restored session ({info.message_count} msgs): {info.preview} ---[/]")
         await self._render_history()
@@ -1745,11 +1746,10 @@ class AgentApp(App[None]):
         for msg in messages:
             await self._chat_context.append(msg)
         await self._chat_context.replace_usage(rows)
+        await self._refresh_token_totals()
 
     def _should_compact(self) -> bool:
-        if self._chat_model is None or self._last_input_tokens == 0:
-            return False
-        return self._last_input_tokens / self._chat_model.context_window > 0.7
+        return self._chat_model is not None and self._context_usage.used_tokens > self._chat_model.compact_at
 
     async def _compact_with_progress(self) -> list[Message] | None:
         """Run compaction while showing a live elapsed-time counter in the chat."""
@@ -2311,7 +2311,8 @@ class AgentApp(App[None]):
         message.input.value = ""
 
         if value == "/usage":
-            await self._write_meta(escape(format_usage(await self._chat_context.get_usage_by_model())))
+            ctx = self._chat_context
+            await self._write_meta(escape(format_usage(await ctx.get_usage_by_model(), await ctx.get_context_usage())))
             return
 
         if value == "/permissions":
@@ -2403,11 +2404,11 @@ class AgentApp(App[None]):
         self._is_running = True
         self._start_run_status()
         await self._tell_classifier(task)
+        await self._refresh_token_totals()
         if self._should_compact():
             messages = await self._compact_with_progress()
             if messages is not None:
                 await self._replace_context(messages)
-                self._last_input_tokens = 0
                 await self._write_meta("[dim]--- Context compacted ---[/]")
 
         cancelled = False
@@ -2477,7 +2478,6 @@ class AgentApp(App[None]):
                                     await self._mount_thinking(before_answer=True)
                                 await self._close_thinking(usage.reasoning_tokens)
                                 self._agent_emoji = "✅"
-                                self._last_input_tokens = usage.input_tokens
                                 await self._update_status()
                             case SessionEndEvent(stop_reason=reason):
                                 await self._close_thinking()

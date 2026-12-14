@@ -357,8 +357,8 @@ async def test_fetch_models_defaults_when_missing(
     m = transport.models["some/minimal"]
     assert m.context_window == 128_000
     assert m.max_output_tokens == 8_000
-    assert m.input_cost == 0.0
-    assert m.output_cost == 0.0
+    assert m.input_cost is None
+    assert m.output_cost is None
 
 
 # ---------------------------------------------------------------------------

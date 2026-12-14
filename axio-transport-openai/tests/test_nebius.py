@@ -220,13 +220,13 @@ async def test_fetch_models_populates_specs(
     assert ds.context_window == 65536
     assert ds.max_output_tokens == 8192
     assert ds.capabilities == frozenset()
-    assert ds.input_cost == 0.0
-    assert ds.output_cost == 0.0
+    assert ds.input_cost is None
+    assert ds.output_cost is None
 
     basic = transport.models["some/basic-model"]
     assert basic.context_window == 128_000
     assert basic.max_output_tokens == 25_000
-    assert basic.input_cost == 0.0
+    assert basic.input_cost is None
 
 
 async def test_fetch_models_clears_and_repopulates(

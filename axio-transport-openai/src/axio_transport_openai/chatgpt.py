@@ -233,7 +233,7 @@ class ChatGPTTransport:
     def model(self) -> ModelSpec | None:
         model = self.models.get(self._model_id) if self._model_id is not None else None
         if self.extended_context and isinstance(model, ChatGPTModel):
-            return replace(model, context_window=model.max_context_window)
+            return replace(model, context_window=model.max_context_window or model.context_window)
         return model
 
     async def fetch_models(self) -> None:

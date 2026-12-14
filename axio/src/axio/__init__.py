@@ -54,6 +54,7 @@ from .transport import (
     RealtimeTransport,
 )
 from .types import INCOMPLETE, StopReason, Usage
+from .usage import ContextUsage
 
 __all__ = [
     "Agent",
@@ -67,6 +68,7 @@ __all__ = [
     "CompletionTransport",
     "ConcurrentGuard",
     "ContextStore",
+    "ContextUsage",
     "Error",
     "Field",
     "FieldInfo",

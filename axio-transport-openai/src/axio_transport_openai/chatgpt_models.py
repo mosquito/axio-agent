@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any
 
-from axio.models import Capability, ModelRegistry, ModelSpec
+from axio.models import Capability, ModelRegistry, ModelSpec, TruncationPolicy
 
 # These are capabilities of the implemented transport, not assertions about a model.
 SUPPORTED_CAPABILITIES = frozenset(
@@ -33,10 +33,6 @@ class ChatGPTModel(ModelSpec):
     visibility: str = ""
     metadata: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}), repr=False, compare=False)
 
-    @property
-    def max_context_window(self) -> int:
-        return max(self.context_window, token_limit(self.metadata, "max_context_window", self.context_window))
-
 
 @dataclass(frozen=True, slots=True)
 class ChatGPTImageModel(ChatGPTModel):
@@ -59,21 +55,21 @@ def supported_reasoning_efforts(model: ModelSpec | None) -> tuple[str, ...]:
     """Use catalog levels when present; otherwise retain the generic fallback."""
     if model is None or Capability.reasoning not in model.capabilities:
         return ()
-    if isinstance(model, ChatGPTModel) and "supported_reasoning_levels" in model.metadata:
-        levels = model.metadata["supported_reasoning_levels"]
-        if not isinstance(levels, list):
-            return ()
-        return tuple(
-            dict.fromkeys(
-                level["effort"]
-                for level in levels
-                if isinstance(level, dict) and isinstance(level.get("effort"), str) and level["effort"]
-            )
-        )
+    if model.supported_reasoning_levels is not None:
+        return model.supported_reasoning_levels
     return ("none", "minimal", "low", "medium", "high", "xhigh")
 
 
-def model_capabilities(entry: Mapping[str, Any], fallback: ModelSpec) -> frozenset[Capability]:
+def _names(items: object, key: str) -> tuple[str, ...]:
+    if not isinstance(items, list):
+        return ()
+    values = (item.get(key) for item in items if isinstance(item, dict))
+    return tuple(dict.fromkeys(value for value in values if isinstance(value, str) and value))
+
+
+def model_capabilities(
+    entry: Mapping[str, Any], fallback: ModelSpec, levels: tuple[str, ...] | None
+) -> frozenset[Capability]:
     """Enable text/tools for catalog models and read optional API capabilities."""
     caps = set(fallback.capabilities & SUPPORTED_CAPABILITIES) | {Capability.text, Capability.tool_use}
     if "input_modalities" in entry:
@@ -85,13 +81,9 @@ def model_capabilities(entry: Mapping[str, Any], fallback: ModelSpec) -> frozens
                 caps.add(Capability.vision)
             if "audio" in modalities:
                 caps.add(Capability.audio)
-    if "supported_reasoning_levels" in entry:
+    if levels is not None:
         caps.discard(Capability.reasoning)
-        levels = entry["supported_reasoning_levels"]
-        if isinstance(levels, list) and any(
-            isinstance(level, dict) and isinstance(level.get("effort"), str) and level["effort"] not in {"", "none"}
-            for level in levels
-        ):
+        if any(level != "none" for level in levels):
             caps.add(Capability.reasoning)
     return frozenset(caps)
 
@@ -118,17 +110,35 @@ def parse_models(body: Any, known: Mapping[str, ModelSpec], *, native: bool = Fa
             raise ValueError(f"Duplicate ChatGPT model slug: {slug}")
         seen.add(slug)
         spec = known.get(slug, ModelSpec(slug))
-        caps = model_capabilities(entry, spec)
+        levels = spec.supported_reasoning_levels
+        if "supported_reasoning_levels" in entry:
+            levels = _names(entry["supported_reasoning_levels"], "effort")
+        tiers = _names(entry["service_tiers"], "id") if "service_tiers" in entry else spec.service_tiers
+        default_level = entry.get("default_reasoning_level", spec.default_reasoning_level)
+        default_tier = entry.get("default_service_tier", spec.default_service_tier)
+        caps = model_capabilities(entry, spec, levels)
         if not native:
             # Plan sharing excludes audio even when the model accepts it.
             caps = caps - {Capability.audio}
+        window = token_limit(entry, "context_window", spec.context_window)
+        percent = token_limit(entry, "effective_context_window_percent", spec.effective_context_window_percent)
+        maximum = token_limit(entry, "max_context_window", spec.max_context_window or window)
+        compact = token_limit(entry, "auto_compact_token_limit", 0)
         result.append(
             ChatGPTModel(
                 id=slug,
                 display_name=entry["display_name"],
                 visibility=entry["visibility"],
                 capabilities=caps,
-                context_window=token_limit(entry, "context_window", spec.context_window),
+                context_window=window,
+                supported_reasoning_levels=levels,
+                default_reasoning_level=default_level if isinstance(default_level, str) else None,
+                service_tiers=tiers,
+                default_service_tier=default_tier if isinstance(default_tier, str) else None,
+                truncation_policy=TruncationPolicy.parse(entry.get("truncation_policy")) or spec.truncation_policy,
+                max_context_window=max(window, maximum),
+                effective_context_window_percent=percent if percent <= 100 else spec.effective_context_window_percent,
+                auto_compact_token_limit=compact or spec.auto_compact_token_limit,
                 max_output_tokens=token_limit(entry, "max_output_tokens", spec.max_output_tokens),
                 metadata=MappingProxyType(deepcopy(entry)),
             )
